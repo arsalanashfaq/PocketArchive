@@ -251,6 +251,9 @@ function renderStatus() {
   $("#compressExistingBtn").textContent = compression.running ? "Compressing existing audio…" : "Compress existing audio in library";
   $("#hostSelect").value = status.host || "127.0.0.1";
   $("#portInput").value = status.port || 8766;
+  $("#accessNote").textContent = status.host === "0.0.0.0"
+    ? `Home-network access is selected. After restarting, open ${status.network_url || "the Mac's LAN address"} from another device on your Wi-Fi. There is no login.`
+    : `This computer only: ${status.local_url || "http://127.0.0.1:8766"}. Choose Home network, save, and restart to use ${status.network_url || "the Mac's LAN address"} from another device. There is no login on the home network.`;
 
   if ((sync.running || (status.compression || {}).running) && !state.syncTimer) {
     state.wasSyncing = true;
@@ -400,6 +403,7 @@ function renderDetail() {
       <button class="btn" id="copySummaryBtn">Copy summary</button>
       <button class="btn" id="copyTranscriptBtn">Copy transcript</button>
       <button class="btn" id="revealBtn">Reveal folder</button>
+      ${!isTrash ? `<button class="btn" id="refreshPocketBtn">Refresh from Pocket (replace audio)</button>` : ""}
     </div>
 
     <div class="organize-grid">
@@ -457,6 +461,24 @@ function renderDetail() {
       const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/reveal`, { method: "POST", json: {} });
       toast(data.message || record.path);
     } catch (error) { toast(error.message); }
+  });
+  const refreshPocketBtn = $("#refreshPocketBtn");
+  if (refreshPocketBtn) refreshPocketBtn.addEventListener("click", async () => {
+    if (!confirm("Replace the local audio, summary, and transcript with Pocket's current version? Use this after trimming in Pocket. Your local notes, folder, tags, and favorite stay.")) return;
+    refreshPocketBtn.disabled = true;
+    refreshPocketBtn.textContent = "Refreshing from Pocket…";
+    try {
+      const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/refresh`, { method: "POST", json: {} });
+      state.selected = data.recording;
+      await loadStatus();
+      await loadRecordings();
+      renderDetail();
+      toast(data.message || "Refreshed from Pocket.");
+    } catch (error) {
+      toast(error.message);
+      refreshPocketBtn.disabled = false;
+      refreshPocketBtn.textContent = "Refresh from Pocket (replace audio)";
+    }
   });
   $("#saveOrganizeBtn").addEventListener("click", async () => {
     await updateSelected({

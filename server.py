@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -34,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.0.7"
+VERSION = "1.0.9"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()
@@ -125,6 +126,19 @@ def https_context() -> ssl.SSLContext:
     _HTTPS_CONTEXT = ssl.create_default_context()
     _HTTPS_CONTEXT_SOURCE = "Python default CA bundle"
     return _HTTPS_CONTEXT
+
+
+def local_network_ip() -> str | None:
+    """Best-effort LAN IPv4 address for display in Settings/startup."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return str(sock.getsockname()[0])
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return None
 
 
 def now_iso() -> str:
@@ -1212,6 +1226,14 @@ def sync_recordings(
             if existing:
                 existing_by_id[recording_id] = existing
             remote_updated = iso_or_none(item.get("updated_at"))
+            remote_duration = normalize_duration(item, [])
+            existing_duration = float((existing or {}).get("duration") or 0)
+            duration_changed = bool(
+                existing
+                and remote_duration > 0
+                and existing_duration > 0
+                and abs(remote_duration - existing_duration) > 60
+            )
             existing_files = existing.get("files") or {} if existing else {}
             existing_dir = Path(existing["_dir"]) if existing and existing.get("_dir") else None
             complete_enough = bool(
@@ -1227,6 +1249,7 @@ def sync_recordings(
                 and not full_refresh
                 and not force_audio
                 and complete_enough
+                and not duration_changed
                 and remote_updated
                 and existing.get("updated_at") == remote_updated
             ):
@@ -1253,6 +1276,9 @@ def sync_recordings(
                 # The list response sometimes carries fields the detail omits.
                 merged = dict(item)
                 merged.update({k: v for k, v in detail.items() if v is not None})
+                detail_duration = normalize_duration(merged, normalize_segments(merged))
+                if existing and detail_duration > 0 and existing_duration > 0 and abs(detail_duration - existing_duration) > 60:
+                    duration_changed = True
                 meta, outcome = save_recording(
                     root,
                     merged,
@@ -1261,7 +1287,7 @@ def sync_recordings(
                     download_audio_enabled=bool(cfg.get("download_audio", True)),
                     compress_audio_enabled=bool(cfg.get("compress_audio", True)),
                     audio_bitrate_kbps=int(cfg.get("audio_bitrate_kbps") or 32),
-                    force_audio=force_audio,
+                    force_audio=force_audio or duration_changed,
                     existing=existing,
                 )
                 if outcome == "downloaded":
@@ -1315,6 +1341,34 @@ def sync_recordings(
 def set_compression_state(**updates: Any) -> None:
     with SYNC_LOCK:
         COMPRESSION_STATE.update(updates)
+
+
+def refresh_recording_from_pocket(recording_id: str, client: PocketClient | None = None) -> dict[str, Any]:
+    cfg = load_config()
+    root = archive_root(cfg)
+    existing = find_record(recording_id, root)
+    if not existing:
+        raise ValueError("Recording not found.")
+    client = client or PocketClient(str(cfg.get("api_key") or ""))
+    folder_items = client.optional_list("/public/folders")
+    folder_names = {
+        str(item.get("id")): str(item.get("name") or item.get("title"))
+        for item in folder_items
+        if item.get("id") and (item.get("name") or item.get("title"))
+    }
+    detail = client.get_recording(recording_id)
+    meta, _outcome = save_recording(
+        root,
+        detail,
+        client,
+        folder_names,
+        download_audio_enabled=bool(cfg.get("download_audio", True)),
+        compress_audio_enabled=bool(cfg.get("compress_audio", True)),
+        audio_bitrate_kbps=int(cfg.get("audio_bitrate_kbps") or 32),
+        force_audio=True,
+        existing=existing,
+    )
+    return public_record(meta, root, include_content=True)
 
 
 def compress_existing_audio() -> dict[str, Any]:
@@ -1779,7 +1833,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api_rename_folder()
             if path == "/api/import":
                 return self.api_import()
-            match = re.fullmatch(r"/api/recordings/([^/]+)/(update|trash|restore|delete|reveal)", path)
+            match = re.fullmatch(r"/api/recordings/([^/]+)/(update|trash|restore|delete|reveal|refresh)", path)
             if match:
                 return self.api_recording_action(urllib.parse.unquote(match.group(1)), match.group(2))
             self.send_error_json("Not found.", 404)
@@ -1844,6 +1898,11 @@ class Handler(BaseHTTPRequestHandler):
                 "compression": COMPRESSION_STATE,
                 "host": cfg.get("host"),
                 "port": cfg.get("port"),
+                "local_url": f"http://127.0.0.1:{int(cfg.get('port') or DEFAULT_PORT)}",
+                "network_url": (
+                    f"http://{local_network_ip()}:{int(cfg.get('port') or DEFAULT_PORT)}"
+                    if local_network_ip() else None
+                ),
                 "last_sync_at": cfg.get("last_sync_at"),
                 "last_sync_result": cfg.get("last_sync_result"),
                 "sync": SYNC_STATE,
@@ -2103,6 +2162,12 @@ class Handler(BaseHTTPRequestHandler):
         if not meta:
             return self.send_error_json("Recording not found.", 404)
         body = self.read_json_body() if int(self.headers.get("Content-Length") or 0) else {}
+        if action == "refresh":
+            try:
+                refreshed = refresh_recording_from_pocket(recording_id)
+            except Exception as exc:
+                return self.send_error_json(str(exc), 502)
+            return self.send_json({"ok": True, "recording": refreshed, "message": "Refreshed from Pocket; local audio was replaced with Pocket's current version."})
         if action == "update":
             updated = update_record(meta, body, root)
             return self.send_json({"ok": True, "recording": public_record(updated, root, include_content=True)})
@@ -2155,6 +2220,8 @@ def main() -> None:
     display_host = "127.0.0.1" if host == "0.0.0.0" else host
     print(f"{APP_NAME} {VERSION}")
     print(f"Open: http://{display_host}:{port}")
+    if host == "0.0.0.0" and local_network_ip():
+        print(f"Home network: http://{local_network_ip()}:{port}")
     print(f"Archive: {root}")
     https_context()
     print(f"HTTPS certificates: {_HTTPS_CONTEXT_SOURCE}")

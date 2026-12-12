@@ -86,7 +86,7 @@ Pocket Archive can only retrieve material Pocket still makes available to your a
 
 ## Settings and privacy
 
-- Default access is `127.0.0.1` only: this computer, not your home network.
+- Default access is `127.0.0.1` only: this computer, not your home network. To use it from a phone or another computer on your Wi-Fi, choose **Settings → Access → Home network**, save, and restart Pocket Archive. Settings and the startup banner show the LAN URL (for example `http://10.0.0.84:8766`). There is no login in home-network mode, so anyone on that network can open the archive.
 - The API key is stored in `config.json` beside `server.py`, with owner-only permissions where the operating system supports them. Do not share that file or commit it to Git.
 - The default archive is `~/PocketArchive`. Back it up with Time Machine or your normal backup.
 - Home-network access can be enabled in Settings, but there is no login. Anyone on the LAN could then read the archive, so leave it off unless you specifically want phone/tablet access at home.
@@ -129,7 +129,7 @@ Pocket may still be processing the recording, the summary may not be included fo
 
 ### Audio is missing
 
-Confirm **Download the audio file for every recording** is enabled, then use **Re-download missing/changed audio** in Settings. The sync message reports per-recording errors. If Pocket says “recording audio not available,” Pocket Archive keeps the summary and transcript, records that audio is unavailable from Pocket, and reports it as a warning rather than a sync error; **Re-download missing/changed audio** can check again later.
+If you trim a recording in Pocket after it was downloaded, open it in Pocket Archive and use **Refresh from Pocket (replace audio)**; sync also re-downloads audio automatically when Pocket's duration changes by more than a minute. Confirm **Download the audio file for every recording** is enabled, then use **Re-download missing/changed audio** in Settings for a library-wide check. The sync message reports per-recording errors. If Pocket says “recording audio not available,” Pocket Archive keeps the summary and transcript, records that audio is unavailable from Pocket, and reports it as a warning rather than a sync error; **Re-download missing/changed audio** can check again later.
 
 ### The app says the port is already in use
 
