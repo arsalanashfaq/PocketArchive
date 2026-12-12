@@ -4,6 +4,8 @@ Pocket Archive is a local-first library for recordings from the Pocket AI record
 
 It is intentionally similar in spirit to a local Energy Dashboard: Python 3 standard library only, no account with this app, no cloud database, and no build step.
 
+![Pocket Archive library view with sample data](docs/pocket-archive-screenshot.png)
+
 ## What it keeps
 
 For each recording, Pocket Archive saves a folder containing as many of these as Pocket makes available:
