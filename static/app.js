@@ -1,0 +1,709 @@
+const state = {
+  status: null,
+  recordings: [],
+  selectedId: null,
+  selected: null,
+  folder: "",
+  tag: "",
+  libraryView: "all",
+  detailTab: "summary",
+  syncTimer: null,
+  wasSyncing: false,
+};
+
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+function esc(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.method && options.method !== "GET") headers["X-Pocket-Archive"] = "1";
+  if (options.json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(options.json);
+    delete options.json;
+  }
+  const response = await fetch(path, { ...options, headers });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.ok === false) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+function toast(message) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.classList.remove("hidden");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => el.classList.add("hidden"), 5200);
+}
+
+function formatDate(value) {
+  if (!value) return "Date unknown";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short", year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit",
+  }).format(date);
+}
+
+function formatDuration(seconds) {
+  const total = Math.round(Number(seconds || 0));
+  if (!total) return "Duration unknown";
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h ? `${h}h ${m}m` : `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes || 0);
+  if (value < 1024) return `${value} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = value / 1024;
+  let unit = units[0];
+  for (let i = 1; i < units.length && size >= 1024; i++) {
+    size /= 1024;
+    unit = units[i];
+  }
+  return `${size.toFixed(size >= 100 ? 0 : 1)} ${unit}`;
+}
+
+function timestamp(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds || 0)));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function inlineMarkdown(text) {
+  let out = esc(text);
+  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  return out;
+}
+
+function markdownToHtml(markdown) {
+  const lines = String(markdown || "").split(/\r?\n/);
+  const html = [];
+  let listType = null;
+  let inCode = false;
+  let code = [];
+  let table = [];
+
+  const closeList = () => {
+    if (listType) html.push(`</${listType}>`);
+    listType = null;
+  };
+  const flushTable = () => {
+    if (!table.length) return;
+    const rows = table.filter((row) => !/^\s*\|?\s*:?-{3,}/.test(row));
+    html.push("<table>");
+    rows.forEach((row, index) => {
+      const cells = row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const tag = index === 0 ? "th" : "td";
+      html.push(`<tr>${cells.map((cell) => `<${tag}>${inlineMarkdown(cell)}</${tag}>`).join("")}</tr>`);
+    });
+    html.push("</table>");
+    table = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (line.trim().startsWith("```")) {
+      closeList(); flushTable();
+      if (inCode) {
+        html.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+        code = []; inCode = false;
+      } else inCode = true;
+      continue;
+    }
+    if (inCode) { code.push(rawLine); continue; }
+    if (/^\s*\|.*\|\s*$/.test(line)) { closeList(); table.push(line); continue; }
+    flushTable();
+    if (!line.trim()) { closeList(); continue; }
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
+      closeList();
+      const level = Math.min(4, heading[1].length);
+      html.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`);
+      continue;
+    }
+    const unordered = line.match(/^\s*[-*]\s+(.*)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (unordered || ordered) {
+      const wanted = unordered ? "ul" : "ol";
+      if (listType !== wanted) { closeList(); html.push(`<${wanted}>`); listType = wanted; }
+      let content = (unordered || ordered)[1];
+      const task = content.match(/^\[([ xX])\]\s+(.*)$/);
+      if (task) content = `${task[1].toLowerCase() === "x" ? "☑" : "☐"} ${task[2]}`;
+      html.push(`<li>${inlineMarkdown(content)}</li>`);
+      continue;
+    }
+    closeList();
+    if (line.trim().startsWith(">")) {
+      html.push(`<blockquote>${inlineMarkdown(line.trim().replace(/^>\s?/, ""))}</blockquote>`);
+    } else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) {
+      html.push("<hr>");
+    } else {
+      html.push(`<p>${inlineMarkdown(line.trim())}</p>`);
+    }
+  }
+  closeList(); flushTable();
+  if (inCode) html.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+  return html.join("\n");
+}
+
+async function loadStatus() {
+  state.status = await api("/api/status");
+  renderStatus();
+  return state.status;
+}
+
+function renderStatus() {
+  const status = state.status;
+  if (!status) return;
+  $("#versionFooter").textContent = `Pocket Archive ${status.version}`;
+  $("#setupBanner").classList.toggle("hidden", status.configured);
+  const sync = status.sync || {};
+  $("#syncStatus").textContent = sync.message || (status.last_sync_at ? `Last sync ${formatDate(status.last_sync_at)}` : "Not synced yet");
+  $("#syncBtn").disabled = Boolean(sync.running);
+  $("#syncBtn").textContent = sync.running ? "Syncing…" : "Sync now";
+  $("#syncDetail").textContent = sync.running
+    ? `${sync.message || "Syncing…"} (${sync.current || 0}/${sync.total || 0})`
+    : (sync.message || "No sync has run yet.");
+  const stats = status.stats || {};
+  $("#stats").innerHTML = [
+    [stats.recordings || 0, "recordings kept locally"],
+    [stats.hours || 0, "hours recorded"],
+    [formatBytes(stats.bytes), "local archive size"],
+    [stats.missing_audio || 0, "missing audio"],
+    [stats.missing_summary || 0, "missing summary"],
+    [stats.missing_transcript || 0, "missing transcript"],
+  ].map(([value, label]) => `<div class="stat"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+
+  const folders = status.folders || [];
+  $("#folderList").innerHTML = `
+    <button class="folder-btn ${state.folder === "" ? "active" : ""}" data-folder="">
+      <span>All folders</span><span class="count">${stats.recordings || 0}</span>
+    </button>
+    ${folders.map((folder) => `
+      <button class="folder-btn ${state.folder === folder.name ? "active" : ""}" data-folder="${esc(folder.name)}">
+        <span>${esc(folder.name)}</span><span class="count">${folder.count}</span>
+      </button>`).join("")}`;
+  $$("#folderList .folder-btn").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.folder = button.dataset.folder;
+      renderStatus();
+      loadRecordings();
+    });
+  });
+  $("#renameFolderBtn").classList.toggle("hidden", !state.folder);
+
+  const tags = status.tags || [];
+  $("#tagList").innerHTML = tags.length ? tags.map((tag) => `
+    <button class="tag-btn ${state.tag === tag.name ? "active" : ""}" data-tag="${esc(tag.name)}">
+      <span>${esc(tag.name)}</span><span class="count">${tag.count}</span>
+    </button>`).join("") : `<p class="muted small">Tags appear after sync or import.</p>`;
+  $$("#tagList .tag-btn").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.tag = state.tag === button.dataset.tag ? "" : button.dataset.tag;
+      renderStatus();
+      loadRecordings();
+    });
+  });
+
+  $("#apiKeyState").textContent = status.configured
+    ? `Saved key: ${status.api_key_masked}. It is stored only in the local config file.`
+    : "No key saved yet.";
+  $("#archivePathInput").value = status.archive_path_setting || status.archive_path || "~/PocketArchive";
+  $("#autoSyncSelect").value = String(status.auto_sync_minutes || 0);
+  $("#downloadAudioInput").checked = Boolean(status.download_audio);
+  $("#hostSelect").value = status.host || "127.0.0.1";
+  $("#portInput").value = status.port || 8766;
+
+  if (sync.running && !state.syncTimer) {
+    state.wasSyncing = true;
+    state.syncTimer = setInterval(pollSync, 1200);
+  }
+}
+
+async function pollSync() {
+  try {
+    await loadStatus();
+    if (!state.status.sync.running) {
+      clearInterval(state.syncTimer);
+      state.syncTimer = null;
+      await loadRecordings();
+      if (state.selectedId) await selectRecording(state.selectedId, false);
+      if (state.wasSyncing) toast(state.status.sync.message || "Sync finished.");
+      state.wasSyncing = false;
+    }
+  } catch (error) {
+    clearInterval(state.syncTimer);
+    state.syncTimer = null;
+    toast(error.message);
+  }
+}
+
+async function startSync(options = {}) {
+  if (!state.status?.configured) {
+    showView("settings");
+    toast("Add your Pocket API key first.");
+    return;
+  }
+  try {
+    await api("/api/sync", { method: "POST", json: options });
+    state.wasSyncing = true;
+    await loadStatus();
+    if (!state.syncTimer) state.syncTimer = setInterval(pollSync, 1200);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function loadRecordings() {
+  const params = new URLSearchParams({
+    q: $("#searchInput").value.trim(),
+    folder: state.folder,
+    tag: state.tag,
+    view: state.libraryView,
+    sort: $("#sortSelect").value,
+  });
+  const data = await api(`/api/recordings?${params}`);
+  state.recordings = data.recordings;
+  renderRecordings();
+}
+
+function badges(record) {
+  const tags = [...(record.tags || []).map((t) => t.name), ...(record.local_tags || [])].filter(Boolean);
+  return `<div class="badges">
+    <span class="badge ${record.has_audio ? "good" : "warn"}">${record.has_audio ? "Audio saved" : "No audio"}</span>
+    <span class="badge ${record.has_summary ? "good" : "warn"}">${record.has_summary ? "Summary" : "No summary"}</span>
+    <span class="badge ${record.has_transcript ? "good" : "warn"}">${record.has_transcript ? "Transcript" : "No transcript"}</span>
+    ${tags.slice(0, 4).map((tag) => `<span class="badge tag">${esc(tag)}</span>`).join("")}
+  </div>`;
+}
+
+function renderRecordings() {
+  $("#listMeta").textContent = `${state.recordings.length} recording${state.recordings.length === 1 ? "" : "s"}${state.folder ? ` in ${state.folder}` : ""}${state.tag ? ` tagged ${state.tag}` : ""}`;
+  const list = $("#recordingList");
+  if (!state.recordings.length) {
+    list.innerHTML = `<div class="empty-detail"><h2>Nothing here yet</h2><p>${state.status?.configured ? "Run Sync now, or change the search/filter." : "Connect Pocket in Settings, then sync. You can also import exported files."}</p></div>`;
+    return;
+  }
+  list.innerHTML = state.recordings.map((record) => `
+    <button class="recording-card ${record.id === state.selectedId ? "active" : ""}" data-id="${esc(record.id)}">
+      <h3>${record.favorite ? "★ " : ""}${esc(record.title || "Untitled recording")}</h3>
+      <div class="recording-meta">
+        <span>${esc(formatDate(record.recording_at))}</span>
+        <span>${esc(formatDuration(record.duration))}</span>
+        <span>${esc(record.local_folder || "Inbox")}</span>
+      </div>
+      ${record.snippet ? `<p class="snippet">${esc(record.snippet)}</p>` : ""}
+      ${badges(record)}
+    </button>`).join("");
+  $$("#recordingList .recording-card").forEach((card) => {
+    card.addEventListener("click", () => selectRecording(card.dataset.id));
+  });
+}
+
+async function selectRecording(id, scroll = true) {
+  state.selectedId = id;
+  renderRecordings();
+  const data = await api(`/api/recordings/${encodeURIComponent(id)}`);
+  state.selected = data.recording;
+  renderDetail();
+  if (scroll && window.innerWidth <= 980) $("#detailPanel").scrollIntoView({ behavior: "smooth" });
+}
+
+function actionCompleted(action) {
+  return action.local_completed !== undefined ? Boolean(action.local_completed) : Boolean(action.completed);
+}
+
+function renderDetail() {
+  const record = state.selected;
+  if (!record) return;
+  const tags = [...(record.tags || []).map((t) => t.name), ...(record.local_tags || [])].filter(Boolean);
+  const speakers = (record.speakers || []).map((s) => s.name).filter(Boolean);
+  const folders = state.status?.folders || [];
+  const isTrash = Boolean(record.trashed_at);
+  $("#detailPanel").innerHTML = `
+    <div class="detail-head">
+      <div>
+        <h2>${esc(record.title || "Untitled recording")}</h2>
+        <div class="detail-meta">
+          ${esc(formatDate(record.recording_at))} · ${esc(formatDuration(record.duration))} · ${esc(record.local_folder || "Inbox")}
+          ${speakers.length ? `<br>Speakers: ${esc([...new Set(speakers)].join(", "))}` : ""}
+          ${tags.length ? `<br>Tags: ${esc([...new Set(tags)].join(", "))}` : ""}
+          <br><span title="${esc(record.path)}">Local folder: ${esc(record.relative_path || record.path)}</span>
+          ${record.remote_summary_available === false && record.has_summary ? `<br><strong>Pocket no longer returns this summary; your local copy is preserved.</strong>` : ""}
+        </div>
+      </div>
+      <button id="favoriteBtn" class="favorite-btn ${record.favorite ? "on" : ""}" title="Favorite" aria-label="Toggle favorite">★</button>
+    </div>
+
+    ${record.has_audio ? `
+      <div class="audio-box">
+        <div class="audio-controls">
+          <strong>Audio</strong>
+          <button class="btn small" data-seek="-15">−15s</button>
+          <button class="btn small" data-seek="15">+15s</button>
+          <label style="margin:0">Speed
+            <select id="speedSelect">
+              <option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option>
+            </select>
+          </label>
+          <span id="audioTime">00:00</span>
+        </div>
+        <audio id="audioPlayer" controls preload="metadata" src="/api/recordings/${encodeURIComponent(record.id)}/audio"></audio>
+      </div>` : `<div class="audio-box"><strong>No local audio file yet.</strong><br>Run sync again, or check “Needs attention” after Pocket finishes processing.</div>`}
+
+    <div class="detail-actions">
+      <a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/bundle">Download bundle (.zip)</a>
+      ${record.has_summary ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary">Summary .md</a>` : ""}
+      ${record.file_info?.summary_original ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary_original">Original summary</a>` : ""}
+      ${record.has_transcript ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_text">Transcript .txt</a>` : ""}
+      ${record.file_info?.transcript_original ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_original">Original transcript</a>` : ""}
+      ${record.has_audio ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=audio">Audio file</a>` : ""}
+      <button class="btn" id="copySummaryBtn">Copy summary</button>
+      <button class="btn" id="copyTranscriptBtn">Copy transcript</button>
+      <button class="btn" id="revealBtn">Reveal folder</button>
+    </div>
+
+    <div class="organize-grid">
+      <label>Local folder
+        <select id="moveFolderSelect">
+          ${folders.map((folder) => `<option value="${esc(folder.name)}" ${folder.name === record.local_folder ? "selected" : ""}>${esc(folder.name)}</option>`).join("")}
+        </select>
+      </label>
+      <label>Local tags (comma-separated)
+        <input id="localTagsInput" value="${esc((record.local_tags || []).join(", "))}" placeholder="client, follow-up">
+      </label>
+      <label>Local title
+        <input id="localTitleInput" value="${esc(record.title || "")}">
+      </label>
+      <div>
+        <span class="field-note">Folder, title, tags, favorite, notes, and action-item checks are local and survive sync.</span><br>
+        <button class="btn" id="saveOrganizeBtn" style="margin-top:8px">Save organization</button>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      ${[["summary", "Summary"], ["actions", `Action items (${(record.action_items || []).length})`], ["transcript", "Transcript"], ["notes", "My notes"]].map(([key, label]) => `
+        <button class="tab-btn ${state.detailTab === key ? "active" : ""}" data-tab="${key}">${label}</button>`).join("")}
+    </div>
+    <div id="detailTabContent"></div>
+
+    <hr style="border:0;border-top:1px solid var(--line);margin:28px 0">
+    <div class="detail-actions">
+      ${isTrash ? `
+        <button class="btn primary" id="restoreBtn">Restore local copy</button>
+        <button class="btn danger-outline" id="deleteBtn">Permanently delete local copy</button>
+      ` : `<button class="btn danger-outline" id="trashBtn">Move local copy to trash</button>`}
+      <span class="muted small">These actions never change or delete anything in Pocket.</span>
+    </div>`;
+
+  $("#favoriteBtn").addEventListener("click", async () => {
+    await updateSelected({ favorite: !record.favorite });
+  });
+  $$("[data-seek]").forEach((button) => button.addEventListener("click", () => {
+    const audio = $("#audioPlayer");
+    if (audio) audio.currentTime = Math.max(0, audio.currentTime + Number(button.dataset.seek));
+  }));
+  const audio = $("#audioPlayer");
+  if (audio) {
+    $("#speedSelect").addEventListener("change", (event) => { audio.playbackRate = Number(event.target.value); });
+    audio.addEventListener("timeupdate", () => {
+      $("#audioTime").textContent = `${timestamp(audio.currentTime)} / ${timestamp(audio.duration || record.duration)}`;
+      highlightSegment(audio.currentTime);
+    });
+  }
+  $("#copySummaryBtn").addEventListener("click", () => copyText(record.summary_markdown || "", "Summary copied."));
+  $("#copyTranscriptBtn").addEventListener("click", () => copyText(record.transcript_text || "", "Transcript copied."));
+  $("#revealBtn").addEventListener("click", async () => {
+    try {
+      const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/reveal`, { method: "POST", json: {} });
+      toast(data.message || record.path);
+    } catch (error) { toast(error.message); }
+  });
+  $("#saveOrganizeBtn").addEventListener("click", async () => {
+    await updateSelected({
+      local_folder: $("#moveFolderSelect").value,
+      local_tags: $("#localTagsInput").value,
+      title: $("#localTitleInput").value,
+    });
+    toast("Organization saved locally.");
+  });
+  $$(".tab-btn").forEach((button) => button.addEventListener("click", () => {
+    state.detailTab = button.dataset.tab;
+    renderDetail();
+  }));
+  const trashBtn = $("#trashBtn");
+  if (trashBtn) trashBtn.addEventListener("click", async () => {
+    if (!confirm("Move this local copy to Pocket Archive trash? Pocket itself will not be changed, and sync will not recreate it until you restore it.")) return;
+    await api(`/api/recordings/${encodeURIComponent(record.id)}/trash`, { method: "POST", json: {} });
+    state.selected = null; state.selectedId = null;
+    $("#detailPanel").innerHTML = `<div class="empty-detail"><h2>Moved to local trash</h2><p>Restore it from the Local trash view if needed.</p></div>`;
+    await loadStatus(); await loadRecordings();
+  });
+  const restoreBtn = $("#restoreBtn");
+  if (restoreBtn) restoreBtn.addEventListener("click", async () => {
+    const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/restore`, { method: "POST", json: {} });
+    state.selected = data.recording;
+    await loadStatus(); await loadRecordings(); renderDetail();
+  });
+  const deleteBtn = $("#deleteBtn");
+  if (deleteBtn) deleteBtn.addEventListener("click", async () => {
+    if (!confirm("Permanently delete this local copy? This cannot be undone. Pocket itself will not be changed.")) return;
+    await api(`/api/recordings/${encodeURIComponent(record.id)}/delete`, { method: "POST", json: { confirm: "DELETE" } });
+    state.selected = null; state.selectedId = null;
+    $("#detailPanel").innerHTML = `<div class="empty-detail"><h2>Local copy deleted</h2></div>`;
+    await loadStatus(); await loadRecordings();
+  });
+  renderDetailTab();
+}
+
+function renderDetailTab() {
+  const record = state.selected;
+  const container = $("#detailTabContent");
+  if (!record || !container) return;
+  if (state.detailTab === "summary") {
+    container.innerHTML = record.summary_markdown
+      ? `<article class="markdown">${markdownToHtml(record.summary_markdown)}</article>`
+      : `<p class="muted">No summary has been downloaded for this recording yet. Pocket may still be processing it, the plan may not include it, or it may have expired before the first sync.</p>`;
+    return;
+  }
+  if (state.detailTab === "actions") {
+    const actions = record.action_items || [];
+    container.innerHTML = actions.length ? `<div class="action-list">${actions.map((action) => {
+      const key = String(action.id || action.text);
+      const done = actionCompleted(action);
+      return `<label class="action-item ${done ? "done" : ""}">
+        <input type="checkbox" data-action-key="${esc(key)}" ${done ? "checked" : ""}>
+        <span>${esc(action.text)}${action.assignee ? `<br><small>Owner: ${esc(action.assignee)}</small>` : ""}${action.due_date ? `<br><small>Due: ${esc(action.due_date)}</small>` : ""}</span>
+      </label>`;
+    }).join("")}</div>` : `<p class="muted">No action items were downloaded for this recording.</p>`;
+    $$("[data-action-key]").forEach((checkbox) => checkbox.addEventListener("change", async () => {
+      await updateSelected({ action_completed: { [checkbox.dataset.actionKey]: checkbox.checked } }, false);
+      renderDetailTab();
+    }));
+    return;
+  }
+  if (state.detailTab === "transcript") {
+    const segments = record.transcript_segments || [];
+    container.innerHTML = `
+      <div class="transcript-tools">
+        <input id="transcriptSearch" type="search" placeholder="Find in transcript…">
+        <label class="check-row" style="margin:0"><input id="followAudio" type="checkbox" checked> Follow audio</label>
+      </div>
+      <div id="segmentList">${segments.length ? segments.map((segment, index) => `
+        <button class="segment" data-index="${index}" data-start="${Number(segment.start || 0)}" data-end="${Number(segment.end || 0)}">
+          <time>${timestamp(segment.start)}</time>
+          <span class="speaker">${esc(segment.speaker_name || segment.speaker || "Speaker")}</span>
+          <span class="text">${esc(segment.text)}</span>
+        </button>`).join("") : `<p class="muted">No transcript has been downloaded yet.</p>`}</div>`;
+    $$("#segmentList .segment").forEach((segment) => segment.addEventListener("click", () => {
+      const audio = $("#audioPlayer");
+      if (audio) {
+        audio.currentTime = Number(segment.dataset.start || 0);
+        audio.play();
+      }
+    }));
+    $("#transcriptSearch").addEventListener("input", (event) => {
+      const q = event.target.value.trim().toLowerCase();
+      $$("#segmentList .segment").forEach((segment) => {
+        segment.style.display = !q || segment.textContent.toLowerCase().includes(q) ? "" : "none";
+      });
+    });
+    return;
+  }
+  if (state.detailTab === "notes") {
+    container.innerHTML = `
+      <label>My notes
+        <textarea id="notesInput" rows="14" placeholder="Add your own notes. They are saved as notes.md inside this recording's folder and are never overwritten by sync.">${esc(record.notes || "")}</textarea>
+      </label>
+      <button class="btn primary" id="saveNotesBtn">Save notes</button>`;
+    $("#saveNotesBtn").addEventListener("click", async () => {
+      await updateSelected({ notes: $("#notesInput").value }, false);
+      toast("Notes saved in the recording folder.");
+    });
+  }
+}
+
+function highlightSegment(currentTime) {
+  if (state.detailTab !== "transcript") return;
+  let active = null;
+  $$("#segmentList .segment").forEach((segment) => {
+    const start = Number(segment.dataset.start || 0);
+    const end = Number(segment.dataset.end || 0);
+    const isActive = currentTime >= start && (end === 0 || currentTime < Math.max(end, start + 1));
+    segment.classList.toggle("active", isActive);
+    if (isActive) active = segment;
+  });
+  if (active && $("#followAudio")?.checked) {
+    active.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+}
+
+async function updateSelected(updates, rerender = true) {
+  const record = state.selected;
+  const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/update`, {
+    method: "POST",
+    json: updates,
+  });
+  state.selected = data.recording;
+  await loadStatus();
+  await loadRecordings();
+  if (rerender) renderDetail();
+}
+
+async function copyText(text, message) {
+  if (!text) { toast("Nothing to copy yet."); return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(message);
+  } catch {
+    toast("Clipboard access was blocked by the browser.");
+  }
+}
+
+function showView(name) {
+  $$(".nav-btn").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
+  $("#libraryView").classList.toggle("hidden", name !== "library");
+  $("#settingsView").classList.toggle("hidden", name !== "settings");
+  $("#helpView").classList.toggle("hidden", name !== "help");
+}
+
+function setSettingsMessage(message, type = "") {
+  const el = $("#settingsMessage");
+  el.textContent = message;
+  el.className = `message ${type}`;
+}
+
+async function init() {
+  $$(".nav-btn").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
+  $("#setupGo").addEventListener("click", () => showView("settings"));
+  $("#syncBtn").addEventListener("click", () => startSync());
+  $("#syncAgainBtn").addEventListener("click", () => startSync());
+  $("#fullSyncBtn").addEventListener("click", () => startSync({ full_refresh: true }));
+  $("#forceAudioBtn").addEventListener("click", () => startSync({ full_refresh: true, force_audio: true }));
+  $("#searchInput").addEventListener("input", debounce(loadRecordings, 220));
+  $("#sortSelect").addEventListener("change", loadRecordings);
+  $$("[data-library-view]").forEach((button) => button.addEventListener("click", () => {
+    state.libraryView = button.dataset.libraryView;
+    $$("[data-library-view]").forEach((b) => b.classList.toggle("active", b === button));
+    loadRecordings();
+  }));
+  $("#newFolderBtn").addEventListener("click", async () => {
+    const name = prompt("New local folder name:");
+    if (!name) return;
+    try {
+      await api("/api/folders", { method: "POST", json: { name } });
+      await loadStatus();
+      toast(`Folder “${name}” created. Move recordings into it from their detail view.`);
+    } catch (error) { toast(error.message); }
+  });
+  $("#renameFolderBtn").addEventListener("click", async () => {
+    if (!state.folder) return;
+    const name = prompt(`Rename folder “${state.folder}” to:`, state.folder);
+    if (!name || name === state.folder) return;
+    try {
+      await api("/api/folders/rename", { method: "POST", json: { old: state.folder, new: name } });
+      state.folder = name;
+      await loadStatus();
+      await loadRecordings();
+      toast("Folder renamed on this computer. Pocket was not changed.");
+    } catch (error) { toast(error.message); }
+  });
+  $("#importBtn").addEventListener("click", () => $("#importDialog").showModal());
+  $("#closeImportBtn").addEventListener("click", () => $("#importDialog").close());
+  $("#cancelImportBtn").addEventListener("click", () => $("#importDialog").close());
+  $("#importForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const message = $("#importMessage");
+    message.textContent = "Importing…";
+    try {
+      const formData = new FormData(event.currentTarget);
+      const data = await api("/api/import", { method: "POST", body: formData });
+      $("#importDialog").close();
+      event.currentTarget.reset();
+      await loadStatus();
+      await loadRecordings();
+      await selectRecording(data.recording.id);
+      toast("Recording imported into your local archive.");
+    } catch (error) {
+      message.textContent = error.message;
+      message.className = "message error";
+    }
+  });
+  $("#testBtn").addEventListener("click", async () => {
+    setSettingsMessage("Testing connection to Pocket…");
+    try {
+      const data = await api("/api/test-connection", {
+        method: "POST",
+        json: { api_key: $("#apiKeyInput").value.trim() },
+      });
+      setSettingsMessage(data.message, "success");
+    } catch (error) {
+      setSettingsMessage(error.message, "error");
+    }
+  });
+  $("#removeKeyBtn").addEventListener("click", async () => {
+    if (!confirm("Remove the saved Pocket API key from this computer? Downloaded recordings will remain.")) return;
+    await api("/api/settings", { method: "POST", json: { remove_api_key: true } });
+    $("#apiKeyInput").value = "";
+    await loadStatus();
+    setSettingsMessage("Saved API key removed. Your local archive was not changed.", "success");
+  });
+  $("#settingsForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/settings", {
+        method: "POST",
+        json: {
+          api_key: $("#apiKeyInput").value.trim(),
+          archive_path: $("#archivePathInput").value.trim(),
+          auto_sync_minutes: Number($("#autoSyncSelect").value),
+          download_audio: $("#downloadAudioInput").checked,
+          host: $("#hostSelect").value,
+          port: Number($("#portInput").value),
+        },
+      });
+      $("#apiKeyInput").value = "";
+      await loadStatus();
+      await loadRecordings();
+      setSettingsMessage("Settings saved. Restart Pocket Archive if you changed access or port.", "success");
+    } catch (error) {
+      setSettingsMessage(error.message, "error");
+    }
+  });
+
+  await loadStatus();
+  await loadRecordings();
+  if (state.recordings.length) await selectRecording(state.recordings[0].id, false);
+}
+
+function debounce(fn, delay) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), delay);
+  };
+}
+
+init().catch((error) => {
+  $("#syncStatus").textContent = error.message;
+  toast(error.message);
+});

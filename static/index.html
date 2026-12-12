@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pocket Archive</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">P</div>
+      <div>
+        <h1>Pocket Archive</h1>
+        <p>Your recordings, summaries, transcripts, and audio — kept on your computer.</p>
+      </div>
+    </div>
+    <nav class="topnav" aria-label="Main">
+      <button class="nav-btn active" data-view="library">Library</button>
+      <button class="nav-btn" data-view="settings">Settings</button>
+      <button class="nav-btn" data-view="help">Help</button>
+    </nav>
+    <div class="top-actions">
+      <span id="syncStatus" class="sync-status">Loading…</span>
+      <button id="syncBtn" class="btn primary">Sync now</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="setupBanner" class="setup-banner hidden">
+      <div>
+        <h2>Connect Pocket once, then keep your own archive</h2>
+        <p>In Pocket, open <strong>Settings → Developer → API Keys</strong>, create a read-only personal key if that choice is offered, and paste it in Settings here. The key stays in a private config file on this computer; it is not sent anywhere except Pocket.</p>
+      </div>
+      <button class="btn primary" id="setupGo">Connect Pocket</button>
+    </section>
+
+    <section id="libraryView" class="view">
+      <div class="stats" id="stats"></div>
+      <div class="library-grid">
+        <aside class="panel sidebar">
+          <div class="panel-head">
+            <h2>Folders</h2>
+            <button id="newFolderBtn" class="btn small">New</button>
+          </div>
+          <div id="folderList" class="folder-list"></div>
+          <button id="renameFolderBtn" class="btn small wide hidden">Rename selected folder</button>
+          <h3>Views</h3>
+          <div class="view-list">
+            <button data-library-view="all" class="side-btn active">All recordings</button>
+            <button data-library-view="favorites" class="side-btn">Favorites</button>
+            <button data-library-view="missing" class="side-btn">Needs attention</button>
+            <button data-library-view="trash" class="side-btn">Local trash</button>
+          </div>
+          <h3>Tags</h3>
+          <div id="tagList" class="tag-list"></div>
+          <button id="importBtn" class="btn wide">Import a recording</button>
+          <p class="muted small">Sync never deletes a local copy when Pocket expires or removes the cloud version.</p>
+        </aside>
+
+        <section class="panel list-panel">
+          <div class="toolbar">
+            <label class="search-box">
+              <span class="sr-only">Search recordings</span>
+              <input id="searchInput" type="search" placeholder="Search titles, summaries, transcripts, notes…">
+            </label>
+            <select id="sortSelect" aria-label="Sort recordings">
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="title">Title A–Z</option>
+              <option value="longest">Longest first</option>
+            </select>
+          </div>
+          <div id="listMeta" class="list-meta"></div>
+          <div id="recordingList" class="recording-list"></div>
+        </section>
+
+        <section class="panel detail-panel" id="detailPanel">
+          <div class="empty-detail">
+            <h2>Select a recording</h2>
+            <p>Its summary, action items, timestamped transcript, audio, notes, and local folder will appear here.</p>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="settingsView" class="view hidden">
+      <div class="settings-grid">
+        <form id="settingsForm" class="panel settings-card">
+          <h2>Connection &amp; archive</h2>
+          <label>
+            Pocket API key
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="pk_… (leave blank to keep the saved key)">
+            <span id="apiKeyState" class="field-note"></span>
+          </label>
+          <div class="button-row">
+            <button type="button" id="testBtn" class="btn">Test connection</button>
+            <button type="button" id="removeKeyBtn" class="btn danger-outline">Remove saved key</button>
+          </div>
+          <label>
+            Archive folder on this computer
+            <input id="archivePathInput" type="text" placeholder="~/PocketArchive">
+            <span class="field-note">Changing this points the app at a different archive; it does not move existing recordings.</span>
+          </label>
+          <label>
+            Automatic sync while this app is running
+            <select id="autoSyncSelect">
+              <option value="0">Off — sync manually</option>
+              <option value="15">Every 15 minutes</option>
+              <option value="60">Every hour</option>
+              <option value="360">Every 6 hours</option>
+              <option value="1440">Once a day</option>
+            </select>
+          </label>
+          <label class="check-row">
+            <input id="downloadAudioInput" type="checkbox">
+            <span>Download the audio file for every recording</span>
+          </label>
+          <label>
+            Access
+            <select id="hostSelect">
+              <option value="127.0.0.1">This computer only (recommended)</option>
+              <option value="0.0.0.0">Home network — no login, use with care</option>
+            </select>
+            <span class="field-note">Access and port changes take effect after restarting Pocket Archive.</span>
+          </label>
+          <label>
+            Port
+            <input id="portInput" type="number" min="1024" max="65535">
+          </label>
+          <button class="btn primary" type="submit">Save settings</button>
+          <p id="settingsMessage" class="message" role="status"></p>
+        </form>
+
+        <div class="panel settings-card">
+          <h2>Sync</h2>
+          <p id="syncDetail" class="muted">No sync has run yet.</p>
+          <div class="button-row vertical">
+            <button id="syncAgainBtn" class="btn primary">Sync new &amp; changed recordings</button>
+            <button id="fullSyncBtn" class="btn">Re-check every recording</button>
+            <button id="forceAudioBtn" class="btn">Re-download missing/changed audio</button>
+          </div>
+          <h3>What gets saved</h3>
+          <ul class="plain-list">
+            <li><code>audio.mp3</code> (or Pocket’s original format)</li>
+            <li><code>summary.md</code> and <code>action-items.md</code></li>
+            <li><code>transcript.md</code>, <code>transcript.txt</code>, and <code>transcript.json</code></li>
+            <li><code>metadata.json</code>, <code>pocket.json</code>, and your <code>notes.md</code></li>
+          </ul>
+          <p class="muted">Folders are organized as <code>Folder / Year / Month / Recording</code>. Back up the archive folder with Time Machine or your usual backup and the library is yours independent of Pocket.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="helpView" class="view hidden">
+      <div class="panel help-card">
+        <h2>How Pocket Archive works</h2>
+        <ol>
+          <li>Create a Pocket API key under <strong>Settings → Developer → API Keys</strong> in Pocket.</li>
+          <li>Paste it into Pocket Archive Settings and test the connection.</li>
+          <li>Choose <strong>Sync now</strong>. The first sync downloads every recording the key can see, including historical recordings still available in your Pocket account.</li>
+          <li>Use folders, tags, favorites, search, notes, and action-item checkboxes locally. These local choices survive later syncs.</li>
+        </ol>
+        <h3>Important limits</h3>
+        <ul>
+          <li>Pocket Archive can only download what Pocket still makes available to your account/API key. If Pocket already deleted a summary or recording before the first sync, this app cannot recreate it from Pocket.</li>
+          <li>Once downloaded, local files are not deleted when Pocket’s retention period expires.</li>
+          <li>If your Pocket plan does not expose Developer/API Keys, use <strong>Import a recording</strong> with Pocket’s exported audio, summary, and transcript files.</li>
+          <li>Keep the API key private. Anyone with it may be able to read the recordings it can access.</li>
+        </ul>
+        <h3>Finding files without this app</h3>
+        <p>Open the archive folder shown in Settings. Every recording is a normal folder containing readable Markdown/text files and the audio, so Finder, Spotlight, Obsidian, VS Code, or a backup drive can use it directly.</p>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="importDialog">
+    <form id="importForm" method="dialog">
+      <div class="dialog-head">
+        <h2>Import a recording</h2>
+        <button type="button" class="icon-btn" id="closeImportBtn" aria-label="Close">×</button>
+      </div>
+      <label>Title <input name="title" required placeholder="Meeting title"></label>
+      <label>Date &amp; time <input name="recording_at" type="datetime-local"></label>
+      <label>Folder <input name="local_folder" value="Imports"></label>
+      <label>Tags (comma-separated) <input name="tags" placeholder="work, client"></label>
+      <label>Audio file <input name="audio" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.opus,.aac,.flac,.webm,.mp4"></label>
+      <label>Summary file (.txt, .md, or .docx) <input name="summary_file" type="file" accept=".txt,.md,.markdown,.docx,.pdf"></label>
+      <label>Or paste summary <textarea name="summary" rows="4"></textarea></label>
+      <label>Transcript file (.txt, .md, or .docx) <input name="transcript_file" type="file" accept=".txt,.md,.markdown,.docx,.pdf"></label>
+      <label>Or paste transcript <textarea name="transcript" rows="5"></textarea></label>
+      <div class="button-row end">
+        <button type="button" class="btn" id="cancelImportBtn">Cancel</button>
+        <button type="submit" class="btn primary">Import</button>
+      </div>
+      <p id="importMessage" class="message" role="status"></p>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <footer><span id="versionFooter">Pocket Archive</span> · Local-first · Your files stay in ordinary folders</footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>
