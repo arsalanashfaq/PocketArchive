@@ -1,6 +1,6 @@
 # Pocket Archive
 
-Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders. Downloaded speech audio is compressed to mono AAC (`.m4a`) by default—32 kbps, about 14 MB per hour—using ffmpeg when installed or macOS `afconvert` otherwise. Settings can change the bitrate, disable compression, or compress audio already in the library.
+Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders. Downloaded speech audio is compressed to mono AAC (`.m4a`) by default—32 kbps, about 14 MB per hour—using ffmpeg when installed or macOS `afconvert` otherwise (ffmpeg is required for compression on Windows/Linux; without it, audio is kept in Pocket's original format). Settings can change the bitrate, disable compression, or compress audio already in the library.
 
 It is intentionally similar in spirit to a local Energy Dashboard: Python 3 standard library only, no account with this app, no cloud database, and no build step.
 
@@ -66,6 +66,56 @@ You can also run it directly:
 python3 server.py
 ```
 
+## Run it on Windows
+
+Pocket Archive runs on Windows with Python 3. It has no third-party Python dependencies.
+
+1. Install Python 3 from <https://www.python.org/downloads/windows/>. During setup, select **Add python.exe to PATH**. The `py` launcher included with the official installer also works.
+2. Download and unzip the Pocket Archive release, or clone this repository.
+3. Move the `pocket-archive` folder somewhere permanent, such as `C:\Users\YourName\pocket-archive`. Avoid leaving it in Downloads if you plan to keep using it.
+4. Double-click **`start.bat`**. A Command Prompt window opens, Pocket Archive starts, and your browser should open <http://127.0.0.1:8766>. Keep the Command Prompt window open while you use the app; press **Ctrl+C** there to stop it.
+5. If Windows SmartScreen warns about an unrecognized app/script, choose **More info → Run anyway** only if you downloaded Pocket Archive from a source you trust.
+6. In Pocket, go to **Settings → Developer → API Keys** and create a personal API key. Choose read-only access if Pocket offers that choice.
+7. In Pocket Archive, open **Settings**, paste the key, test the connection, save, and choose **Sync now**.
+
+By default, recordings are saved under `%USERPROFILE%\PocketArchive` (for example `C:\Users\YourName\PocketArchive`). You can change that in **Settings → Archive folder**; changing it points Pocket Archive at a different folder and does not move existing recordings.
+
+### Windows audio compression
+
+Audio compression on Windows requires **ffmpeg** on your `PATH`. Without ffmpeg, Pocket Archive still downloads and plays recordings, but keeps Pocket's original audio format instead of converting speech to smaller mono AAC `.m4a` files.
+
+Install ffmpeg with Windows Package Manager, then restart Pocket Archive:
+
+```powershell
+winget install --id Gyan.FFmpeg -e
+```
+
+Verify it in a new Command Prompt or PowerShell window:
+
+```powershell
+ffmpeg -version
+```
+
+### Windows home-network access and firewall
+
+Default access is this computer only. If you choose **Settings → Access → Home network**, save, and restart, Windows Defender Firewall may ask whether Python can communicate on private networks. Allow **Private networks** if you want to open Pocket Archive from your phone or another computer on your home Wi-Fi. Do not allow public networks unless you understand the risk: home-network mode has no login, so anyone who can reach the address can open the archive.
+
+### Run it manually on Windows
+
+From Command Prompt or PowerShell in the app folder:
+
+```powershell
+py -3 server.py
+```
+
+If the `py` launcher is unavailable:
+
+```powershell
+python server.py
+```
+
+Then open <http://127.0.0.1:8766>.
+
 ## First sync and historical recordings
 
 The first sync asks Pocket for every recording visible to the API key, page by page. It downloads the detail, summary, transcript, action items, and audio for each one.
@@ -81,7 +131,7 @@ Pocket Archive can only retrieve material Pocket still makes available to your a
 - Check off action items locally.
 - Add private notes saved as `notes.md` in the recording folder.
 - Download a recording bundle, summary, transcript, or audio file.
-- Reveal the recording's folder in Finder.
+- Reveal the recording's folder in Finder (macOS), Explorer (Windows), or your file manager (Linux).
 - Import exported Pocket audio/summary/transcript files manually if API access is unavailable on your plan.
 
 ## Settings and privacy

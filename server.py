@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.0.9"
+VERSION = "1.1.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()
@@ -870,7 +870,7 @@ def compress_audio_file(path: Path, bitrate_kbps: int = 32) -> tuple[Path, dict[
     tmp.unlink(missing_ok=True)
     compressor = audio_compressor()
     if not compressor:
-        raise PocketAPIError("No audio compressor found. Install ffmpeg, or use macOS afconvert.")
+        raise PocketAPIError("No audio compressor found. Install ffmpeg (required on Windows/Linux), or use macOS afconvert.")
     if compressor == "ffmpeg":
         command = [
             "ffmpeg", "-y", "-v", "error", "-i", str(path),
@@ -2200,6 +2200,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if sys.platform == "darwin":
                     subprocess.Popen(["open", str(record_dir)])
+                elif sys.platform == "win32":
+                    subprocess.Popen(["explorer", str(record_dir)])
                 elif sys.platform.startswith("linux"):
                     subprocess.Popen(["xdg-open", str(record_dir)])
                 else:
