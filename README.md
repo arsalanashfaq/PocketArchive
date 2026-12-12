@@ -2,7 +2,7 @@
 
 Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders. Downloaded speech audio is compressed to mono AAC (`.m4a`) by default—32 kbps, about 14 MB per hour—using ffmpeg when installed or macOS `afconvert` otherwise (ffmpeg is required for compression on Windows/Linux; without it, audio is kept in Pocket's original format). Settings can change the bitrate, disable compression, or compress audio already in the library.
 
-It is intentionally similar in spirit to a local Energy Dashboard: Python 3 standard library only, no account with this app, no cloud database, and no build step.
+It is intentionally simple and local-first: Python 3 standard library only, no account with this app, no cloud database, and no build step.
 
 ![Pocket Archive library view with sample data](docs/pocket-archive-screenshot.png)
 
@@ -185,7 +185,7 @@ If you trim a recording in Pocket after it was downloaded, open it in Pocket Arc
 
 ### The app says the port is already in use
 
-Another copy may already be running. Open <http://127.0.0.1:8766>, or change the port in Settings and restart. Pocket Archive uses port 8766 by default so it does not collide with the Energy Dashboard on 8765.
+Another copy may already be running. Open <http://127.0.0.1:8766>, or change the port in Settings and restart. Pocket Archive uses port 8766 by default.
 
 ## Development
 
