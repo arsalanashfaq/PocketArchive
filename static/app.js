@@ -1,6 +1,8 @@
 const state = {
   status: null,
   recordings: [],
+  audioRecordings: [],
+  currentView: "library",
   selectedId: null,
   selected: null,
   folder: "",
@@ -183,11 +185,22 @@ function renderStatus() {
   $("#syncDetail").textContent = sync.running
     ? `${sync.message || "Syncing…"} (${sync.current || 0}/${sync.total || 0})`
     : (sync.message || "No sync has run yet.");
+  const syncErrors = (sync.errors && sync.errors.length)
+    ? sync.errors
+    : ((status.last_sync_result || {}).errors || []);
+  $("#syncErrors").innerHTML = syncErrors.map((error) => `<li>${esc(error)}</li>`).join("");
+  $("#syncErrors").classList.toggle("hidden", !syncErrors.length);
+  const syncWarnings = (sync.warnings && sync.warnings.length)
+    ? sync.warnings
+    : ((status.last_sync_result || {}).warnings || []);
+  $("#syncWarnings").innerHTML = syncWarnings.map((warning) => `<li>${esc(warning)}</li>`).join("");
+  $("#syncWarnings").classList.toggle("hidden", !syncWarnings.length);
   const stats = status.stats || {};
   $("#stats").innerHTML = [
     [stats.recordings || 0, "recordings kept locally"],
     [stats.hours || 0, "hours recorded"],
     [formatBytes(stats.bytes), "local archive size"],
+    [formatBytes(stats.audio_bytes), "audio size"],
     [stats.missing_audio || 0, "missing audio"],
     [stats.missing_summary || 0, "missing summary"],
     [stats.missing_transcript || 0, "missing transcript"],
@@ -200,7 +213,7 @@ function renderStatus() {
     </button>
     ${folders.map((folder) => `
       <button class="folder-btn ${state.folder === folder.name ? "active" : ""}" data-folder="${esc(folder.name)}">
-        <span>${esc(folder.name)}</span><span class="count">${folder.count}</span>
+        <span>${esc(folder.name)}<small class="folder-size">${esc(formatBytes(folder.total_bytes))} total · ${esc(formatBytes(folder.audio_bytes))} audio</small></span><span class="count">${folder.count}</span>
       </button>`).join("")}`;
   $$("#folderList .folder-btn").forEach((button) => {
     button.addEventListener("click", () => {
@@ -230,10 +243,16 @@ function renderStatus() {
   $("#archivePathInput").value = status.archive_path_setting || status.archive_path || "~/PocketArchive";
   $("#autoSyncSelect").value = String(status.auto_sync_minutes || 0);
   $("#downloadAudioInput").checked = Boolean(status.download_audio);
+  $("#compressAudioInput").checked = status.compress_audio !== false;
+  $("#audioBitrateSelect").value = String(status.audio_bitrate_kbps || 32);
+  const compression = status.compression || {};
+  $("#compressionDetail").textContent = compression.message || "Existing audio has not been compressed in this session.";
+  $("#compressExistingBtn").disabled = Boolean(compression.running || sync.running);
+  $("#compressExistingBtn").textContent = compression.running ? "Compressing existing audio…" : "Compress existing audio in library";
   $("#hostSelect").value = status.host || "127.0.0.1";
   $("#portInput").value = status.port || 8766;
 
-  if (sync.running && !state.syncTimer) {
+  if ((sync.running || (status.compression || {}).running) && !state.syncTimer) {
     state.wasSyncing = true;
     state.syncTimer = setInterval(pollSync, 1200);
   }
@@ -242,10 +261,11 @@ function renderStatus() {
 async function pollSync() {
   try {
     await loadStatus();
-    if (!state.status.sync.running) {
+    if (!state.status.sync.running && !(state.status.compression || {}).running) {
       clearInterval(state.syncTimer);
       state.syncTimer = null;
       await loadRecordings();
+      if (state.currentView === "audio") await loadAudioRecordings();
       if (state.selectedId) await selectRecording(state.selectedId, false);
       if (state.wasSyncing) toast(state.status.sync.message || "Sync finished.");
       state.wasSyncing = false;
@@ -344,7 +364,7 @@ function renderDetail() {
       <div>
         <h2>${esc(record.title || "Untitled recording")}</h2>
         <div class="detail-meta">
-          ${esc(formatDate(record.recording_at))} · ${esc(formatDuration(record.duration))} · ${esc(record.local_folder || "Inbox")}
+          ${esc(formatDate(record.recording_at))} · ${esc(formatDuration(record.duration))} · ${esc(record.local_folder || "Inbox")} · Audio: ${record.file_info?.audio ? `${esc(formatBytes(record.file_info.audio.size))} (${esc(record.file_info.audio.name)}${record.audio_compressed ? `, ${esc(record.audio_bitrate_kbps || "")} kbps AAC` : ""})` : (record.audio_unavailable ? "unavailable from Pocket" : "not saved")}
           ${speakers.length ? `<br>Speakers: ${esc([...new Set(speakers)].join(", "))}` : ""}
           ${tags.length ? `<br>Tags: ${esc([...new Set(tags)].join(", "))}` : ""}
           <br><span title="${esc(record.path)}">Local folder: ${esc(record.relative_path || record.path)}</span>
@@ -579,11 +599,77 @@ async function copyText(text, message) {
   }
 }
 
+async function loadAudioRecordings() {
+  const data = await api("/api/recordings?view=all&sort=newest");
+  state.audioRecordings = data.recordings;
+  renderAudio();
+}
+
+function audioSize(record) {
+  return Number(record.file_info?.audio?.size || 0);
+}
+
+function renderAudio() {
+  const folders = [...(state.status?.folders || [])].sort((a, b) => Number(b.total_bytes || 0) - Number(a.total_bytes || 0));
+  const totalFolderBytes = folders.reduce((sum, folder) => sum + Number(folder.total_bytes || 0), 0);
+  $("#folderSpace").innerHTML = folders.map((folder) => {
+    const percent = totalFolderBytes ? (Number(folder.total_bytes || 0) / totalFolderBytes) * 100 : 0;
+    return `<div class="folder-space-card">
+      <div class="folder-space-head"><strong>${esc(folder.name)}</strong><span>${esc(formatBytes(folder.total_bytes))}</span></div>
+      <div class="space-bar"><span style="width:${percent.toFixed(1)}%"></span></div>
+      <div class="folder-space-meta">${folder.count} recording${folder.count === 1 ? "" : "s"} · ${folder.audio_count || 0} audio file${folder.audio_count === 1 ? "" : "s"} · ${esc(formatBytes(folder.audio_bytes))} audio · ${percent.toFixed(1)}% of folders</div>
+    </div>`;
+  }).join("") || `<p class="muted">No folders yet.</p>`;
+
+  const query = $("#audioSearchInput").value.trim().toLowerCase();
+  const sort = $("#audioSortSelect").value;
+  let records = state.audioRecordings.filter((record) =>
+    !query || `${record.title || ""} ${record.local_folder || ""}`.toLowerCase().includes(query)
+  );
+  records = [...records].sort((a, b) => {
+    if (sort === "size-asc") return audioSize(a) - audioSize(b);
+    if (sort === "newest") return String(b.recording_at || "").localeCompare(String(a.recording_at || ""));
+    if (sort === "title") return String(a.title || "").localeCompare(String(b.title || ""));
+    if (sort === "longest") return Number(b.duration || 0) - Number(a.duration || 0);
+    return audioSize(b) - audioSize(a);
+  });
+  const all = state.audioRecordings;
+  const withAudio = all.filter((record) => audioSize(record) > 0);
+  const totalAudio = withAudio.reduce((sum, record) => sum + audioSize(record), 0);
+  const compressed = withAudio.filter((record) => record.audio_compressed).length;
+  $("#audioSummary").textContent = `${withAudio.length} audio files · ${formatBytes(totalAudio)} total audio · ${compressed} compressed · ${all.length - withAudio.length} without local audio · ${formatBytes(totalFolderBytes)} across all folders.`;
+  $("#audioTableBody").innerHTML = records.map((record) => {
+    const info = record.file_info?.audio;
+    const format = info ? info.name.split(".").pop().toUpperCase() : "—";
+    const status = info
+      ? (record.audio_compressed ? `Compressed${record.audio_bitrate_kbps ? ` · ${record.audio_bitrate_kbps} kbps` : ""}` : "Original")
+      : (record.audio_unavailable ? "Unavailable from Pocket" : "No local audio");
+    return `<tr class="audio-row" data-id="${esc(record.id)}" title="Open recording">
+      <td><strong>${esc(record.title || "Untitled recording")}</strong></td>
+      <td>${esc(record.local_folder || "Inbox")}</td>
+      <td>${esc(formatDate(record.recording_at))}</td>
+      <td>${esc(formatDuration(record.duration))}</td>
+      <td>${esc(format)}</td>
+      <td>${esc(status)}</td>
+      <td class="numeric"><strong>${info ? esc(formatBytes(info.size)) : "—"}</strong></td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted">No recordings match.</td></tr>`;
+  $$("#audioTableBody .audio-row").forEach((row) => {
+    row.addEventListener("click", async () => {
+      showView("library");
+      await selectRecording(row.dataset.id);
+    });
+  });
+}
+
 function showView(name) {
+  state.currentView = name;
   $$(".nav-btn").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
   $("#libraryView").classList.toggle("hidden", name !== "library");
+  $("#audioView").classList.toggle("hidden", name !== "audio");
   $("#settingsView").classList.toggle("hidden", name !== "settings");
   $("#helpView").classList.toggle("hidden", name !== "help");
+  if (name === "audio") loadAudioRecordings().catch((error) => toast(error.message));
 }
 
 function setSettingsMessage(message, type = "") {
@@ -599,6 +685,18 @@ async function init() {
   $("#syncAgainBtn").addEventListener("click", () => startSync());
   $("#fullSyncBtn").addEventListener("click", () => startSync({ full_refresh: true }));
   $("#forceAudioBtn").addEventListener("click", () => startSync({ full_refresh: true, force_audio: true }));
+  $("#compressExistingBtn").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/compress-audio", { method: "POST", json: {} });
+      if (!data.started) toast("Sync or compression is already running.");
+      state.wasSyncing = true;
+      await loadStatus();
+      if (!state.syncTimer) state.syncTimer = setInterval(pollSync, 1200);
+    } catch (error) { toast(error.message); }
+  });
+  $("#audioRefreshBtn").addEventListener("click", async () => { await loadStatus(); await loadAudioRecordings(); });
+  $("#audioSearchInput").addEventListener("input", debounce(renderAudio, 150));
+  $("#audioSortSelect").addEventListener("change", renderAudio);
   $("#searchInput").addEventListener("input", debounce(loadRecordings, 220));
   $("#sortSelect").addEventListener("change", loadRecordings);
   $$("[data-library-view]").forEach((button) => button.addEventListener("click", () => {
@@ -677,6 +775,8 @@ async function init() {
           archive_path: $("#archivePathInput").value.trim(),
           auto_sync_minutes: Number($("#autoSyncSelect").value),
           download_audio: $("#downloadAudioInput").checked,
+          compress_audio: $("#compressAudioInput").checked,
+          audio_bitrate_kbps: Number($("#audioBitrateSelect").value),
           host: $("#hostSelect").value,
           port: Number($("#portInput").value),
         },

@@ -53,22 +53,25 @@ DETAIL = {
 
 
 class FakeClient:
-    def __init__(self, detail):
+    def __init__(self, detail, folders=None, list_includes_folder_id=True):
         self.detail = detail
+        self.folders = folders or [{"id": "folder-work", "name": "Work"}]
+        self.list_includes_folder_id = list_includes_folder_id
 
     def optional_list(self, path):
         if path.endswith("/folders"):
-            return [{"id": "folder-work", "name": "Work"}]
+            return list(self.folders)
         return []
 
     def list_all_recordings(self):
-        return [
-            {
-                "id": self.detail["id"],
-                "title": self.detail["title"],
-                "updated_at": self.detail["updated_at"],
-            }
-        ]
+        item = {
+            "id": self.detail["id"],
+            "title": self.detail["title"],
+            "updated_at": self.detail["updated_at"],
+        }
+        if self.list_includes_folder_id:
+            item["folder_id"] = self.detail.get("folder_id")
+        return [item]
 
     def get_recording(self, recording_id):
         return dict(self.detail)
@@ -154,6 +157,65 @@ class PocketArchiveTests(unittest.TestCase):
         self.assertTrue(preserved["favorite"])
         self.assertTrue(preserved["action_items"][0]["local_completed"])
         self.assertFalse(preserved["remote_summary_available"])
+
+    def test_sync_creates_empty_pocket_folders_and_follows_moves(self):
+        server.sync_recordings(client=FakeClient(DETAIL))
+        moved_detail = dict(DETAIL, folder_id="folder-new")
+        result = server.sync_recordings(
+            client=FakeClient(
+                moved_detail,
+                folders=[
+                    {"id": "folder-work", "name": "Work"},
+                    {"id": "folder-new", "name": "New Folder"},
+                    {"id": "folder-empty", "name": "Empty Folder"},
+                ],
+                list_includes_folder_id=False,
+            )
+        )
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["skipped"], 0)
+        self.assertTrue((self.root / "Empty Folder").is_dir())
+        records = server.scan_recordings(self.root)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["local_folder"], "New Folder")
+        self.assertEqual(records[0]["pocket_folder"], "New Folder")
+        self.assertIn("/New Folder/", records[0]["_dir"])
+        folder_names = {folder["name"] for folder in server.list_local_folders(self.root, records)}
+        self.assertIn("Empty Folder", folder_names)
+        self.assertIn("New Folder", folder_names)
+
+    def test_unavailable_audio_is_a_warning_not_an_error(self):
+        class NoAudioClient(FakeClient):
+            def get_audio_url(self, recording_id):
+                raise server.PocketAPIError("recording audio not available", 404)
+
+        result = server.sync_recordings(client=NoAudioClient(DETAIL))
+        self.assertEqual(result["downloaded"], 1)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["warnings"]), 1)
+        records = server.scan_recordings(self.root)
+        self.assertTrue(records[0]["audio_unavailable"])
+        self.assertFalse(records[0]["has_audio"])
+        self.assertTrue(records[0]["has_summary"])
+        self.assertTrue(records[0]["has_transcript"])
+
+    def test_compress_audio_file_to_mono_aac(self):
+        if not server.audio_compressor():
+            self.skipTest("no audio compressor available")
+        source = Path(self.tmp.name) / "audio.wav"
+        server.subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=3", "-ac", "2", "-ar", "44100",
+                str(source),
+            ],
+            check=True,
+        )
+        compressed, info = server.compress_audio_file(source, 32)
+        self.assertEqual(compressed.suffix, ".m4a")
+        self.assertTrue(info["audio_compressed"])
+        self.assertLess(info["audio_bytes"], info["audio_original_bytes"])
+        self.assertFalse(source.exists())
 
     def test_https_requests_use_verified_context(self):
         captured = {}

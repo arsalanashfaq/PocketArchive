@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.0.1"
+VERSION = "1.0.7"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()
@@ -54,9 +54,21 @@ SYNC_STATE: dict[str, Any] = {
     "updated": 0,
     "skipped": 0,
     "errors": [],
+    "warnings": [],
     "started_at": None,
     "finished_at": None,
     "message": "Not synced yet in this session.",
+}
+
+COMPRESSION_STATE: dict[str, Any] = {
+    "running": False,
+    "current": 0,
+    "total": 0,
+    "compressed": 0,
+    "skipped": 0,
+    "saved_bytes": 0,
+    "errors": [],
+    "message": "Existing audio has not been compressed in this session.",
 }
 
 _HTTPS_CONTEXT: ssl.SSLContext | None = None
@@ -125,6 +137,8 @@ def default_config() -> dict[str, Any]:
         "archive_path": DEFAULT_ARCHIVE,
         "auto_sync_minutes": 0,
         "download_audio": True,
+        "compress_audio": True,
+        "audio_bitrate_kbps": 32,
         "host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
         "last_sync_at": None,
@@ -825,12 +839,87 @@ def download_audio(url: str, destination_without_ext: Path) -> Path:
         return destination
 
 
+def audio_compressor() -> str | None:
+    """Return the available local speech-audio compressor, if any."""
+    if shutil.which("ffmpeg"):
+        return "ffmpeg"
+    if shutil.which("afconvert"):
+        return "afconvert"
+    return None
+
+
+def compress_audio_file(path: Path, bitrate_kbps: int = 32) -> tuple[Path, dict[str, Any]]:
+    """Transcode speech audio to mono AAC (.m4a), keeping the original on failure."""
+    bitrate_kbps = max(16, min(128, int(bitrate_kbps or 32)))
+    original_bytes = path.stat().st_size
+    tmp = path.with_name("audio.compressed.m4a")
+    tmp.unlink(missing_ok=True)
+    compressor = audio_compressor()
+    if not compressor:
+        raise PocketAPIError("No audio compressor found. Install ffmpeg, or use macOS afconvert.")
+    if compressor == "ffmpeg":
+        command = [
+            "ffmpeg", "-y", "-v", "error", "-i", str(path),
+            "-vn", "-ac", "1", "-ar", "22050",
+            "-c:a", "aac", "-b:a", f"{bitrate_kbps}k",
+            "-movflags", "+faststart", str(tmp),
+        ]
+    else:
+        command = [
+            "afconvert", "-f", "m4af", "-d", "aac@22050",
+            "-b", str(bitrate_kbps * 1000), "--mix",
+            str(path), str(tmp),
+        ]
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+        if completed.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+            detail = (completed.stderr or completed.stdout or "compression failed").strip()[-300:]
+            raise PocketAPIError(detail)
+        compressed_bytes = tmp.stat().st_size
+        if compressed_bytes >= original_bytes:
+            tmp.unlink(missing_ok=True)
+            return path, {
+                "audio_compressed": False,
+                "audio_codec": path.suffix.lower().lstrip("."),
+                "audio_bitrate_kbps": None,
+                "audio_original_bytes": original_bytes,
+                "audio_bytes": original_bytes,
+                "audio_saved_bytes": 0,
+            }
+        destination = path.with_name("audio.m4a")
+        tmp.replace(destination)
+        if destination.resolve() != path.resolve():
+            path.unlink(missing_ok=True)
+        return destination, {
+            "audio_compressed": True,
+            "audio_codec": "aac",
+            "audio_bitrate_kbps": bitrate_kbps,
+            "audio_original_bytes": original_bytes,
+            "audio_bytes": compressed_bytes,
+            "audio_saved_bytes": original_bytes - compressed_bytes,
+        }
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def recording_folder_id(value: dict[str, Any]) -> Any:
+    folder = value.get("folder")
+    return (
+        value.get("folder_id")
+        or value.get("folderId")
+        or (folder.get("id") if isinstance(folder, dict) else None)
+    )
+
+
 def save_recording(
     root: Path,
     detail: dict[str, Any],
     client: PocketClient | None,
     folder_names: dict[str, str],
     download_audio_enabled: bool = True,
+    compress_audio_enabled: bool = True,
+    audio_bitrate_kbps: int = 32,
     force_audio: bool = False,
     existing: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
@@ -843,11 +932,27 @@ def save_recording(
     updated_at = iso_or_none(detail.get("updated_at"))
     segments = normalize_segments(detail)
     summary, actions, mind_map = normalize_summary(detail)
-    pocket_folder = folder_names.get(str(detail.get("folder_id") or ""), "")
-    local_folder = safe_folder_name((existing or {}).get("local_folder") or pocket_folder or "Inbox")
+    pocket_folder = folder_names.get(str(recording_folder_id(detail) or ""), "")
+    existing_local = safe_folder_name((existing or {}).get("local_folder") or "")
+    existing_pocket = safe_folder_name((existing or {}).get("pocket_folder") or "")
+    # Follow Pocket when a recording is moved/renamed there, unless the user
+    # has deliberately organized it into a different local folder.
+    if pocket_folder and (not existing_local or existing_local in {existing_pocket, "Inbox"}):
+        local_folder = safe_folder_name(pocket_folder)
+    else:
+        local_folder = safe_folder_name(existing_local or pocket_folder or "Inbox")
 
     if existing and existing.get("_dir"):
         record_dir = Path(existing["_dir"])
+        desired_dir = recording_folder(root, local_folder, recording_at, title, recording_id).with_name(record_dir.name)
+        if record_dir.resolve() != desired_dir.resolve():
+            if desired_dir.exists():
+                desired_dir = desired_dir.with_name(
+                    desired_dir.name + "-" + hashlib.sha1(recording_id.encode()).hexdigest()[:6]
+                )
+            desired_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(record_dir), str(desired_dir))
+            record_dir = desired_dir
     else:
         record_dir = recording_folder(root, local_folder, recording_at, title, recording_id)
         if record_dir.exists():
@@ -867,6 +972,9 @@ def save_recording(
         "notes": "notes.md",
     }
     errors: list[str] = []
+    warnings: list[str] = []
+    audio_unavailable = bool((existing or {}).get("audio_unavailable")) and not force_audio
+    audio_unavailable_reason = str((existing or {}).get("audio_unavailable_reason") or "") if audio_unavailable else ""
 
     # Retention protection: never erase a good local summary/transcript just
     # because a later Pocket response no longer includes it.
@@ -909,20 +1017,43 @@ def save_recording(
         files["mind_map"] = "mind-map.json"
 
     audio_path = record_dir / str(files["audio"]) if files.get("audio") else None
-    need_audio = download_audio_enabled and client is not None and (force_audio or not audio_path or not audio_path.exists())
+    compression_info: dict[str, Any] = {
+        "audio_compressed": bool((existing or {}).get("audio_compressed")),
+        "audio_codec": (existing or {}).get("audio_codec"),
+        "audio_bitrate_kbps": (existing or {}).get("audio_bitrate_kbps"),
+        "audio_original_bytes": (existing or {}).get("audio_original_bytes"),
+        "audio_bytes": audio_path.stat().st_size if audio_path and audio_path.exists() else None,
+        "audio_saved_bytes": (existing or {}).get("audio_saved_bytes") or 0,
+    }
+    need_audio = download_audio_enabled and client is not None and not audio_unavailable and (force_audio or not audio_path or not audio_path.exists())
     if need_audio:
         try:
             audio_url = client.get_audio_url(recording_id)
             if not audio_url:
-                errors.append("Pocket did not return an audio download URL.")
+                audio_unavailable = True
+                audio_unavailable_reason = "Pocket did not return an audio download URL."
+                warnings.append("Pocket does not make audio available for this recording; its summary and transcript were kept.")
             else:
                 downloaded = download_audio(audio_url, record_dir / "audio")
                 # Remove a stale audio file with a different extension.
                 if audio_path and audio_path.exists() and audio_path != downloaded:
                     audio_path.unlink(missing_ok=True)
                 files["audio"] = downloaded.name
+                if compress_audio_enabled:
+                    try:
+                        compressed_path, compression_info = compress_audio_file(downloaded, audio_bitrate_kbps)
+                        files["audio"] = compressed_path.name
+                    except Exception as exc:
+                        warnings.append(f"Audio was kept uncompressed because compression failed: {exc}")
+                audio_unavailable = False
+                audio_unavailable_reason = ""
         except Exception as exc:
-            errors.append(f"Audio download failed: {exc}")
+            if "audio not available" in str(exc).lower() or getattr(exc, "status", None) == 404:
+                audio_unavailable = True
+                audio_unavailable_reason = str(exc)
+                warnings.append("Pocket does not make audio available for this recording; its summary and transcript were kept.")
+            else:
+                errors.append(f"Audio download failed: {exc}")
     elif files.get("audio") and not (record_dir / str(files["audio"])).exists():
         files["audio"] = None
 
@@ -939,7 +1070,7 @@ def save_recording(
         "duration": normalize_duration(detail, segments),
         "language": detail.get("language"),
         "state": detail.get("state"),
-        "folder_id": detail.get("folder_id"),
+        "folder_id": recording_folder_id(detail),
         "pocket_folder": pocket_folder or None,
         "local_folder": local_folder,
         "tags": normalize_tags(detail.get("tags")),
@@ -955,10 +1086,15 @@ def save_recording(
         "favorite": False,
         "synced_at": now_iso(),
         "sync_errors": errors,
+        "sync_warnings": warnings,
+        "audio_unavailable": audio_unavailable and not files.get("audio"),
+        "audio_unavailable_reason": audio_unavailable_reason if audio_unavailable and not files.get("audio") else "",
+        **compression_info,
         "transcript_error": detail.get("transcript_error"),
         "summarizations_errors": detail.get("summarizations_errors") or [],
     }
     meta = merge_local_state(existing, meta)
+    meta["local_folder"] = local_folder
     # If Pocket's summary vanished after retention expiry, keep the local one
     # and make that state visible instead of pretending it is still in Pocket.
     meta["remote_summary_available"] = bool(summary)
@@ -973,6 +1109,51 @@ def save_recording(
 def set_sync_state(**updates: Any) -> None:
     with SYNC_LOCK:
         SYNC_STATE.update(updates)
+
+
+def reconcile_pocket_folder(
+    root: Path,
+    existing: dict[str, Any] | None,
+    folder_id: Any,
+    folder_names: dict[str, str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Apply a Pocket folder move without re-downloading an unchanged recording."""
+    if not existing or existing.get("trashed_at") or not existing.get("_dir"):
+        return existing, False
+    old_pocket_folder = safe_folder_name(existing.get("pocket_folder") or "")
+    local_folder = safe_folder_name(existing.get("local_folder") or "Inbox")
+    if folder_id is None:
+        # Explicitly unfiled in Pocket (only call this with a detail
+        # response, never with a list item that merely omits folder_id).
+        if not old_pocket_folder and not existing.get("folder_id"):
+            return existing, False
+        updated = dict(existing)
+        updated["folder_id"] = None
+        updated["pocket_folder"] = None
+        if local_folder == old_pocket_folder and local_folder != "Inbox":
+            return move_record_to_folder(updated, "Inbox", root), True
+        record_dir = Path(updated["_dir"])
+        stored = {key: value for key, value in updated.items() if not key.startswith("_")}
+        atomic_write_json(record_dir / "metadata.json", stored)
+        return updated, True
+
+    new_pocket_folder = safe_folder_name(folder_names.get(str(folder_id or ""), ""))
+    if not new_pocket_folder:
+        return existing, False
+    if new_pocket_folder == old_pocket_folder and str(existing.get("folder_id") or "") == str(folder_id or ""):
+        return existing, False
+
+    updated = dict(existing)
+    updated["folder_id"] = folder_id
+    updated["pocket_folder"] = new_pocket_folder
+    follow_pocket = local_folder in {old_pocket_folder, "Inbox"} or not old_pocket_folder
+    if follow_pocket and local_folder != new_pocket_folder:
+        return move_record_to_folder(updated, new_pocket_folder, root), True
+
+    record_dir = Path(updated["_dir"])
+    stored = {key: value for key, value in updated.items() if not key.startswith("_")}
+    atomic_write_json(record_dir / "metadata.json", stored)
+    return updated, True
 
 
 def sync_recordings(
@@ -992,6 +1173,7 @@ def sync_recordings(
         updated=0,
         skipped=0,
         errors=[],
+        warnings=[],
         started_at=now_iso(),
         finished_at=None,
         message="Asking Pocket for your recordings…",
@@ -1004,11 +1186,16 @@ def sync_recordings(
             for item in folder_items
             if item.get("id") and (item.get("name") or item.get("title"))
         }
+        # Pocket folders should appear locally even before a recording is
+        # moved into them.
+        for folder_name in folder_names.values():
+            (root / safe_folder_name(folder_name)).mkdir(parents=True, exist_ok=True)
         remote = client.list_all_recordings()
         existing_by_id = {str(r.get("id")): r for r in scan_recordings(root)}
         set_sync_state(total=len(remote), phase="downloading", message=f"Found {len(remote)} recording(s) in Pocket.")
         downloaded = updated = skipped = 0
         errors: list[str] = []
+        warnings: list[str] = []
         for index, item in enumerate(remote, start=1):
             recording_id = str(item.get("id") or "")
             title = str(item.get("title") or "Untitled recording")
@@ -1017,6 +1204,13 @@ def sync_recordings(
             if existing and existing.get("trashed_at") and not include_trashed:
                 skipped += 1
                 continue
+            folder_changed = False
+            if recording_folder_id(item) is not None:
+                existing, folder_changed = reconcile_pocket_folder(
+                    root, existing, recording_folder_id(item), folder_names
+                )
+            if existing:
+                existing_by_id[recording_id] = existing
             remote_updated = iso_or_none(item.get("updated_at"))
             existing_files = existing.get("files") or {} if existing else {}
             existing_dir = Path(existing["_dir"]) if existing and existing.get("_dir") else None
@@ -1024,7 +1218,7 @@ def sync_recordings(
                 existing
                 and existing.get("has_summary")
                 and existing.get("has_transcript")
-                and (not cfg.get("download_audio", True) or existing.get("has_audio"))
+                and (not cfg.get("download_audio", True) or existing.get("has_audio") or existing.get("audio_unavailable"))
                 and existing_dir
                 and all(not name or (existing_dir / str(name)).exists() for name in existing_files.values())
             )
@@ -1036,7 +1230,23 @@ def sync_recordings(
                 and remote_updated
                 and existing.get("updated_at") == remote_updated
             ):
-                skipped += 1
+                # Pocket's recording list may omit folder_id even though the
+                # detail response includes it. Check the detail before
+                # skipping, or a folder move in Pocket would never be seen.
+                if not folder_changed and recording_folder_id(item) is None:
+                    try:
+                        detail = client.get_recording(recording_id)
+                        existing, folder_changed = reconcile_pocket_folder(
+                            root, existing, recording_folder_id(detail), folder_names
+                        )
+                        if existing:
+                            existing_by_id[recording_id] = existing
+                    except Exception as exc:
+                        errors.append(f"{title}: could not check Pocket folder: {exc}")
+                if folder_changed:
+                    updated += 1
+                else:
+                    skipped += 1
                 continue
             try:
                 detail = client.get_recording(recording_id)
@@ -1049,6 +1259,8 @@ def sync_recordings(
                     client,
                     folder_names,
                     download_audio_enabled=bool(cfg.get("download_audio", True)),
+                    compress_audio_enabled=bool(cfg.get("compress_audio", True)),
+                    audio_bitrate_kbps=int(cfg.get("audio_bitrate_kbps") or 32),
                     force_audio=force_audio,
                     existing=existing,
                 )
@@ -1058,9 +1270,11 @@ def sync_recordings(
                     updated += 1
                 for err in meta.get("sync_errors") or []:
                     errors.append(f"{title}: {err}")
+                for warning in meta.get("sync_warnings") or []:
+                    warnings.append(f"{title}: {warning}")
             except Exception as exc:
                 errors.append(f"{title}: {exc}")
-            set_sync_state(downloaded=downloaded, updated=updated, skipped=skipped, errors=errors[-50:])
+            set_sync_state(downloaded=downloaded, updated=updated, skipped=skipped, errors=errors[-50:], warnings=warnings[-50:])
         result = {
             "ok": not errors,
             "remote_total": len(remote),
@@ -1068,25 +1282,126 @@ def sync_recordings(
             "updated": updated,
             "skipped": skipped,
             "errors": errors,
+            "warnings": warnings,
             "finished_at": now_iso(),
         }
         cfg = load_config()
         cfg["last_sync_at"] = result["finished_at"]
-        cfg["last_sync_result"] = {k: result[k] for k in ("ok", "remote_total", "downloaded", "updated", "skipped")}
+        cfg["last_sync_result"] = {
+            **{k: result[k] for k in ("ok", "remote_total", "downloaded", "updated", "skipped")},
+            "error_count": len(errors),
+            "errors": errors[-50:],
+            "warning_count": len(warnings),
+            "warnings": warnings[-50:],
+        }
         save_config(cfg)
         set_sync_state(
             running=False,
             phase="done",
+            warnings=warnings[-50:],
             finished_at=result["finished_at"],
             message=(
                 f"Sync complete: {downloaded} new, {updated} updated, {skipped} already current"
-                + (f", {len(errors)} error(s)." if errors else ".")
+                + (f", {len(errors)} error(s)" if errors else "")
+                + (f", {len(warnings)} warning(s)." if warnings else ".")
             ),
         )
         return result
     except Exception as exc:
         set_sync_state(running=False, phase="error", finished_at=now_iso(), message=str(exc), errors=[str(exc)])
         raise
+
+
+def set_compression_state(**updates: Any) -> None:
+    with SYNC_LOCK:
+        COMPRESSION_STATE.update(updates)
+
+
+def compress_existing_audio() -> dict[str, Any]:
+    cfg = load_config()
+    root = archive_root(cfg)
+    bitrate = int(cfg.get("audio_bitrate_kbps") or 32)
+    records = [record for record in scan_recordings(root) if not record.get("trashed_at")]
+    candidates = []
+    for record in records:
+        filename = (record.get("files") or {}).get("audio")
+        if not filename:
+            continue
+        path = Path(record["_dir"]) / str(filename)
+        if path.exists():
+            candidates.append((record, path))
+    set_compression_state(
+        running=True,
+        current=0,
+        total=len(candidates),
+        compressed=0,
+        skipped=0,
+        saved_bytes=0,
+        errors=[],
+        message=f"Compressing existing audio to {bitrate} kbps mono AAC…",
+    )
+    compressed = skipped = saved_bytes = 0
+    errors: list[str] = []
+    try:
+        for index, (record, path) in enumerate(candidates, start=1):
+            title = str(record.get("title") or "Untitled recording")
+            set_compression_state(current=index, message=f"Compressing {index} of {len(candidates)}: {title}")
+            if record.get("audio_compressed") and int(record.get("audio_bitrate_kbps") or 999) <= bitrate:
+                skipped += 1
+                continue
+            try:
+                new_path, info = compress_audio_file(path, bitrate)
+                if info.get("audio_compressed"):
+                    compressed += 1
+                    saved_bytes += int(info.get("audio_saved_bytes") or 0)
+                else:
+                    skipped += 1
+                updated = dict(record)
+                updated.setdefault("files", {})["audio"] = new_path.name
+                updated.update(info)
+                stored = {key: value for key, value in updated.items() if not key.startswith("_")}
+                atomic_write_json(Path(record["_dir"]) / "metadata.json", stored)
+            except Exception as exc:
+                errors.append(f"{title}: {exc}")
+            set_compression_state(
+                compressed=compressed,
+                skipped=skipped,
+                saved_bytes=saved_bytes,
+                errors=errors[-50:],
+            )
+        message = (
+            f"Audio compression complete: {compressed} compressed, {skipped} already small/current, "
+            f"{saved_bytes / (1024 * 1024):.1f} MB saved"
+            + (f", {len(errors)} error(s)." if errors else ".")
+        )
+        set_compression_state(running=False, message=message, errors=errors[-50:])
+        return {
+            "ok": not errors,
+            "compressed": compressed,
+            "skipped": skipped,
+            "saved_bytes": saved_bytes,
+            "errors": errors,
+        }
+    except Exception as exc:
+        set_compression_state(running=False, message=str(exc), errors=[str(exc)])
+        raise
+
+
+def start_compression_async() -> bool:
+    with SYNC_LOCK:
+        if COMPRESSION_STATE.get("running") or SYNC_STATE.get("running"):
+            return False
+        COMPRESSION_STATE["running"] = True
+        COMPRESSION_STATE["message"] = "Starting audio compression…"
+
+    def run() -> None:
+        try:
+            compress_existing_audio()
+        except Exception:
+            traceback.print_exc()
+
+    threading.Thread(target=run, daemon=True, name="pocket-audio-compression").start()
+    return True
 
 
 def start_sync_async(**kwargs: Any) -> bool:
@@ -1124,18 +1439,34 @@ def auto_sync_loop() -> None:
 
 
 def list_local_folders(root: Path, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    counts: dict[str, int] = {}
+    folders: dict[str, dict[str, Any]] = {}
+
+    def entry(name: str) -> dict[str, Any]:
+        return folders.setdefault(
+            name,
+            {"name": name, "count": 0, "audio_count": 0, "audio_bytes": 0, "total_bytes": 0},
+        )
+
     for record in records:
         if record.get("trashed_at"):
             continue
-        folder = safe_folder_name(record.get("local_folder") or "Inbox")
-        counts[folder] = counts.get(folder, 0) + 1
+        folder = entry(safe_folder_name(record.get("local_folder") or "Inbox"))
+        folder["count"] += 1
+        audio_name = (record.get("files") or {}).get("audio")
+        if audio_name and record.get("_dir"):
+            audio_path = Path(record["_dir"]) / str(audio_name)
+            if audio_path.exists() and audio_path.is_file():
+                folder["audio_count"] += 1
+                folder["audio_bytes"] += audio_path.stat().st_size
     if root.exists():
         for child in root.iterdir():
             if child.is_dir() and not child.name.startswith("."):
-                counts.setdefault(child.name, 0)
-    counts.setdefault("Inbox", 0)
-    return [{"name": name, "count": counts[name]} for name in sorted(counts, key=str.lower)]
+                folder = entry(child.name)
+                folder["total_bytes"] = sum(
+                    path.stat().st_size for path in child.rglob("*") if path.is_file()
+                )
+    entry("Inbox")
+    return [folders[name] for name in sorted(folders, key=str.lower)]
 
 
 def move_record_to_folder(meta: dict[str, Any], folder_name: str, root: Path) -> dict[str, Any]:
@@ -1433,6 +1764,9 @@ class Handler(BaseHTTPRequestHandler):
                     include_trashed=bool(body.get("include_trashed")),
                 )
                 return self.send_json({"ok": True, "started": started, "sync": SYNC_STATE})
+            if path == "/api/compress-audio":
+                started = start_compression_async()
+                return self.send_json({"ok": True, "started": started, "compression": COMPRESSION_STATE})
             if path == "/api/folders":
                 body = self.read_json_body()
                 root = archive_root()
@@ -1504,6 +1838,10 @@ class Handler(BaseHTTPRequestHandler):
                 "archive_path_setting": cfg.get("archive_path"),
                 "auto_sync_minutes": cfg.get("auto_sync_minutes"),
                 "download_audio": bool(cfg.get("download_audio", True)),
+                "compress_audio": bool(cfg.get("compress_audio", True)),
+                "audio_bitrate_kbps": int(cfg.get("audio_bitrate_kbps") or 32),
+                "audio_compressor": audio_compressor(),
+                "compression": COMPRESSION_STATE,
                 "host": cfg.get("host"),
                 "port": cfg.get("port"),
                 "last_sync_at": cfg.get("last_sync_at"),
@@ -1514,6 +1852,10 @@ class Handler(BaseHTTPRequestHandler):
                     "trashed": len(records) - len(active),
                     "hours": round(sum(float(r.get("duration") or 0) for r in active) / 3600, 2),
                     "bytes": total_bytes,
+                    "audio_bytes": sum(
+                        int(folder.get("audio_bytes") or 0)
+                        for folder in list_local_folders(root, records)
+                    ),
                     "missing_audio": sum(1 for r in active if not r.get("has_audio")),
                     "missing_summary": sum(1 for r in active if not r.get("has_summary")),
                     "missing_transcript": sum(1 for r in active if not r.get("has_transcript")),
@@ -1683,6 +2025,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error_json("Auto-sync must be a number of minutes.")
         if "download_audio" in body:
             cfg["download_audio"] = bool(body["download_audio"])
+        if "compress_audio" in body:
+            cfg["compress_audio"] = bool(body["compress_audio"])
+        if "audio_bitrate_kbps" in body:
+            try:
+                cfg["audio_bitrate_kbps"] = max(16, min(128, int(body["audio_bitrate_kbps"])))
+            except (TypeError, ValueError):
+                return self.send_error_json("Audio bitrate must be a number.")
         if "host" in body:
             host = str(body["host"]).strip()
             if host not in {"127.0.0.1", "0.0.0.0"}:

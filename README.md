@@ -1,6 +1,6 @@
 # Pocket Archive
 
-Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders.
+Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders. Downloaded speech audio is compressed to mono AAC (`.m4a`) by default—32 kbps, about 14 MB per hour—using ffmpeg when installed or macOS `afconvert` otherwise. Settings can change the bitrate, disable compression, or compress audio already in the library.
 
 It is intentionally similar in spirit to a local Energy Dashboard: Python 3 standard library only, no account with this app, no cloud database, and no build step.
 
@@ -32,7 +32,7 @@ Recordings are organized as:
           metadata.json
 ```
 
-You can create local folders such as `Work`, `Clients`, `Family`, or `Ideas` and move recordings into them. Local folders, tags, favorites, notes, title edits, and action-item completion are preserved across syncs.
+You can create local folders such as `Work`, `Clients`, `Family`, or `Ideas` and move recordings into them. Pocket folders—including empty ones—are created locally during sync, and recordings moved between Pocket folders follow that move unless you have deliberately placed them in a different local folder. Local folders, tags, favorites, notes, title edits, and action-item completion are preserved across syncs.
 
 ## Run it on a Mac
 
@@ -129,7 +129,7 @@ Pocket may still be processing the recording, the summary may not be included fo
 
 ### Audio is missing
 
-Confirm **Download the audio file for every recording** is enabled, then use **Re-download missing/changed audio** in Settings. The sync message reports per-recording errors.
+Confirm **Download the audio file for every recording** is enabled, then use **Re-download missing/changed audio** in Settings. The sync message reports per-recording errors. If Pocket says “recording audio not available,” Pocket Archive keeps the summary and transcript, records that audio is unavailable from Pocket, and reports it as a warning rather than a sync error; **Re-download missing/changed audio** can check again later.
 
 ### The app says the port is already in use
 

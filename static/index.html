@@ -17,6 +17,7 @@
     </div>
     <nav class="topnav" aria-label="Main">
       <button class="nav-btn active" data-view="library">Library</button>
+      <button class="nav-btn" data-view="audio">Audio</button>
       <button class="nav-btn" data-view="settings">Settings</button>
       <button class="nav-btn" data-view="help">Help</button>
     </nav>
@@ -84,6 +85,50 @@
       </div>
     </section>
 
+    <section id="audioView" class="view hidden">
+      <div class="panel audio-panel">
+        <div class="audio-head">
+          <div>
+            <h2>Recording audio</h2>
+            <p id="audioSummary" class="muted">Loading audio sizes…</p>
+          </div>
+          <button id="audioRefreshBtn" class="btn">Refresh sizes</button>
+        </div>
+        <h3 class="audio-section-title">Space by folder</h3>
+        <div id="folderSpace" class="folder-space"></div>
+        <h3 class="audio-section-title">Every recording</h3>
+        <div class="toolbar audio-toolbar">
+          <label class="search-box">
+            <span class="sr-only">Search audio</span>
+            <input id="audioSearchInput" type="search" placeholder="Search recording or folder…">
+          </label>
+          <select id="audioSortSelect" aria-label="Sort audio">
+            <option value="size-desc">Largest first</option>
+            <option value="size-asc">Smallest first</option>
+            <option value="newest">Newest first</option>
+            <option value="title">Title A–Z</option>
+            <option value="longest">Longest first</option>
+          </select>
+        </div>
+        <div class="audio-table-wrap">
+          <table class="audio-table">
+            <thead>
+              <tr>
+                <th>Recording</th>
+                <th>Folder</th>
+                <th>Date</th>
+                <th>Duration</th>
+                <th>Format</th>
+                <th>Status</th>
+                <th class="numeric">Audio size</th>
+              </tr>
+            </thead>
+            <tbody id="audioTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section id="settingsView" class="view hidden">
       <div class="settings-grid">
         <form id="settingsForm" class="panel settings-card">
@@ -116,6 +161,20 @@
             <input id="downloadAudioInput" type="checkbox">
             <span>Download the audio file for every recording</span>
           </label>
+          <label class="check-row">
+            <input id="compressAudioInput" type="checkbox">
+            <span>Compress downloaded speech audio to mono AAC (.m4a)</span>
+          </label>
+          <label>
+            Compressed audio quality
+            <select id="audioBitrateSelect">
+              <option value="24">24 kbps — smallest, speech only</option>
+              <option value="32">32 kbps — recommended for meetings</option>
+              <option value="48">48 kbps — clearer speech</option>
+              <option value="64">64 kbps — higher quality</option>
+            </select>
+            <span class="field-note">At 32 kbps, one hour is about 14 MB. Compression uses ffmpeg if installed, otherwise macOS afconvert.</span>
+          </label>
           <label>
             Access
             <select id="hostSelect">
@@ -135,10 +194,14 @@
         <div class="panel settings-card">
           <h2>Sync</h2>
           <p id="syncDetail" class="muted">No sync has run yet.</p>
+          <ul id="syncErrors" class="sync-errors hidden"></ul>
+          <ul id="syncWarnings" class="sync-warnings hidden"></ul>
           <div class="button-row vertical">
             <button id="syncAgainBtn" class="btn primary">Sync new &amp; changed recordings</button>
             <button id="fullSyncBtn" class="btn">Re-check every recording</button>
             <button id="forceAudioBtn" class="btn">Re-download missing/changed audio</button>
+            <button id="compressExistingBtn" class="btn">Compress existing audio in library</button>
+            <p id="compressionDetail" class="muted">Existing audio has not been compressed in this session.</p>
           </div>
           <h3>What gets saved</h3>
           <ul class="plain-list">
