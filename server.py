@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.2.4"
+VERSION = "1.2.8"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 120" role="img" aria-label="Pocket Archive">
+  <rect width="420" height="120" fill="#292524"/>
+  <circle cx="60" cy="60" r="38" fill="none" stroke="#fff7ed" stroke-width="6"/>
+  <g stroke="#ea580c" stroke-width="6" stroke-linecap="square">
+    <path d="M42 52v16"/><path d="M54 42v36"/><path d="M66 36v48"/><path d="M78 48v24"/>
+  </g>
+  <text x="122" y="58" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="42" font-weight="800" letter-spacing="-1.5" fill="#fff7ed">Pocket</text>
+  <text x="124" y="92" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="800" letter-spacing="7" fill="#ea580c">ARCHIVE</text>
+</svg>

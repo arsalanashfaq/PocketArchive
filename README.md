@@ -1,3 +1,5 @@
+![Pocket Archive](docs/pocket-archive-logo.svg)
+
 # Pocket Archive
 
 Pocket Archive is a local-first library for recordings from the Pocket AI recorder by HeyPocket. It uses Pocket's official public API to download recordings to your own computer and organize them in ordinary folders. Downloaded speech audio is compressed to mono AAC (`.m4a`) by default—32 kbps, about 14 MB per hour—using ffmpeg when installed or macOS `afconvert` otherwise (ffmpeg is required for compression on Windows/Linux; without it, audio is kept in Pocket's original format). Settings can change the bitrate, disable compression, or compress audio already in the library.

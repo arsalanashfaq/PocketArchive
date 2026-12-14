@@ -381,6 +381,23 @@ function actionCompleted(action) {
   return action.local_completed !== undefined ? Boolean(action.local_completed) : Boolean(action.completed);
 }
 
+
+const ACTION_ICONS = {
+  bundle: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v3h16v-3"/>',
+  summary: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v5h5"/><path d="M10 13h5M10 17h5"/>',
+  transcript: '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  audio: '<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>',
+  copy: '<rect x="9" y="9" width="11" height="11"/><path d="M5 15V4h11"/>',
+  clipboard: '<rect x="6" y="4" width="12" height="17"/><path d="M9 4a3 3 0 0 1 6 0"/><path d="M9 12h6M9 16h4"/>',
+  folder: '<path d="M3 7h6l2 2h10v10H3z"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3v5h-5"/>',
+  upload: '<path d="M12 16V5"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/>',
+  external: '<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M19 14v6H5V5h6"/>',
+};
+function actionIcon(name, label) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">${ACTION_ICONS[name]}</svg><span>${label}</span>`;
+}
+
 function renderDetail() {
   const record = state.selected;
   if (!record) return;
@@ -419,19 +436,20 @@ function renderDetail() {
         <audio id="audioPlayer" controls preload="metadata" src="/api/recordings/${encodeURIComponent(record.id)}/audio"></audio>
       </div>` : `<div class="audio-box"><strong>No local audio file yet.</strong><br>Run sync again, or check “Needs attention” after Pocket finishes processing.</div>`}
 
-    <div class="detail-actions">
-      <a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/bundle">Download bundle (.zip)</a>
-      ${record.has_summary ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary">Summary .md</a>` : ""}
-      ${record.file_info?.summary_original ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary_original">Original summary</a>` : ""}
-      ${record.has_transcript ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_text">Transcript .txt</a>` : ""}
-      ${record.file_info?.transcript_original ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_original">Original transcript</a>` : ""}
-      ${record.has_audio ? `<a class="btn" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=audio">Audio file</a>` : ""}
-      <button class="btn" id="copySummaryBtn">Copy summary</button>
-      <button class="btn" id="copyTranscriptBtn">Copy transcript</button>
-      <button class="btn" id="revealBtn">Reveal folder</button>
-      ${!isTrash ? `<button class="btn" id="refreshPocketBtn">Refresh from Pocket (replace audio)</button>` : ""}
-      ${!isTrash ? `<button class="btn" id="googleSyncBtn">${record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs"}</button>` : ""}
-      ${record.google_doc_url ? `<a class="btn" href="${esc(record.google_doc_url)}" target="_blank" rel="noopener">Open Google Doc</a>` : ""}
+    <h3 class="actions-heading">Actions</h3>
+    <div class="detail-actions action-toolbar">
+      <a class="btn action-btn" data-tip="Download bundle (.zip)" title="Download bundle (.zip)" aria-label="Download bundle (.zip)" href="/api/recordings/${encodeURIComponent(record.id)}/bundle">${actionIcon("bundle", "Bundle")}</a>
+      ${record.has_summary ? `<a class="btn action-btn" data-tip="Download Summary .md" title="Download Summary .md" aria-label="Download Summary .md" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary">${actionIcon("summary", "Summary")}</a>` : ""}
+      ${record.file_info?.summary_original ? `<a class="btn action-btn" data-tip="Download original summary" title="Download original summary" aria-label="Download original summary" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=summary_original">${actionIcon("summary", "Orig. summary")}</a>` : ""}
+      ${record.has_transcript ? `<a class="btn action-btn" data-tip="Download Transcript .txt" title="Download Transcript .txt" aria-label="Download Transcript .txt" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_text">${actionIcon("transcript", "Transcript")}</a>` : ""}
+      ${record.file_info?.transcript_original ? `<a class="btn action-btn" data-tip="Download original transcript" title="Download original transcript" aria-label="Download original transcript" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=transcript_original">${actionIcon("transcript", "Orig. transcript")}</a>` : ""}
+      ${record.has_audio ? `<a class="btn action-btn" data-tip="Download audio file" title="Download audio file" aria-label="Download audio file" href="/api/recordings/${encodeURIComponent(record.id)}/download?kind=audio">${actionIcon("audio", "Audio")}</a>` : ""}
+      <button class="btn action-btn" data-tip="Copy summary" title="Copy summary" aria-label="Copy summary" id="copySummaryBtn">${actionIcon("copy", "Copy summary")}</button>
+      <button class="btn action-btn" data-tip="Copy transcript" title="Copy transcript" aria-label="Copy transcript" id="copyTranscriptBtn">${actionIcon("clipboard", "Copy transcript")}</button>
+      <button class="btn action-btn" data-tip="Reveal folder" title="Reveal folder" aria-label="Reveal folder" id="revealBtn">${actionIcon("folder", "Folder")}</button>
+      ${!isTrash ? `<button class="btn action-btn" data-tip="Refresh from Pocket (replace audio)" title="Refresh from Pocket (replace audio)" aria-label="Refresh from Pocket (replace audio)" id="refreshPocketBtn">${actionIcon("refresh", "Refresh")}</button>` : ""}
+      ${!isTrash ? `<button class="btn action-btn" data-tip="${record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs"}" title="${record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs"}" aria-label="${record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs"}" id="googleSyncBtn">${actionIcon("upload", record.google_doc_id ? "Update Doc" : "Sync Doc")}</button>` : ""}
+      ${record.google_doc_url ? `<a class="btn action-btn" data-tip="Open Google Doc" title="Open Google Doc" aria-label="Open Google Doc" href="${esc(record.google_doc_url)}" target="_blank" rel="noopener">${actionIcon("external", "Open Doc")}</a>` : ""}
     </div>
 
     <div class="organize-grid">
@@ -715,12 +733,44 @@ async function updateSelected(updates, rerender = true) {
 
 async function copyText(text, message) {
   if (!text) { toast("Nothing to copy yet."); return; }
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(message);
-  } catch {
-    toast("Clipboard access was blocked by the browser.");
+  // navigator.clipboard only works in secure contexts (https or localhost).
+  // On the home network (http://10.0.0.x) browsers block it, so fall back to
+  // the legacy textarea copy, which still works over plain http.
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(message);
+      return;
+    } catch { /* fall through to legacy copy */ }
   }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "0";
+  area.style.left = "0";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+  let copied = false;
+  try { copied = document.execCommand("copy"); } catch { copied = false; }
+  if (copied) {
+    area.remove();
+    toast(message);
+    return;
+  }
+  // Last resort: leave the text visible and selected for manual copy.
+  area.style.opacity = "1";
+  area.style.top = "16px";
+  area.style.left = "16px";
+  area.style.width = "min(720px, calc(100vw - 32px))";
+  area.style.height = "240px";
+  area.style.zIndex = "100";
+  area.select();
+  toast("Press Ctrl+C (or Cmd+C) to copy the selected text, then click elsewhere to close.");
+  area.addEventListener("blur", () => area.remove(), { once: true });
 }
 
 async function loadAudioRecordings() {
