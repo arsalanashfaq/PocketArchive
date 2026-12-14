@@ -256,7 +256,9 @@ function renderStatus() {
     : `This computer only: ${status.local_url || "http://127.0.0.1:8766"}. Choose Home network, save, and restart to use ${status.network_url || "the Mac's LAN address"} from another device. There is no login on the home network.`;
 
   const google = status.google || {};
-  $("#googleStatus").textContent = google.connected
+  $("#googleStatus").textContent = google.connected && google.granted_scopes && !google.drive_scope_granted
+    ? "Connected to Google, but Drive access was not granted. Add the drive.file scope under Google Auth Platform → Data Access, then Disconnect and Connect Google again."
+    : google.connected
     ? `Connected to Google${google.email ? ` as ${google.email}` : ""}. Docs go to ${google.root_folder_name || "Pocket Archive"} / Local folder / Year / Month.`
     : google.configured
       ? "Google OAuth credentials are saved. Choose Connect Google to authorize access."
@@ -907,6 +909,32 @@ async function init() {
       await loadStatus();
       setGoogleMessage("Google settings saved. Choose Connect Google to authorize access.", "success");
     } catch (error) { setGoogleMessage(error.message, "error"); }
+  });
+
+  $("#googleClientJsonInput").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const client = parsed.installed || parsed.web || parsed;
+      const clientId = String(client.client_id || "").trim();
+      const clientSecret = String(client.client_secret || "").trim();
+      if (!clientId || !clientSecret) throw new Error("That JSON does not contain a Google OAuth client ID and secret.");
+      if (parsed.web && !parsed.installed) throw new Error("That is a Web application client. Create a Desktop app client instead.");
+      await api("/api/settings", { method: "POST", json: {
+        google_client_id: clientId,
+        google_client_secret: clientSecret,
+        google_root_folder_name: $("#googleRootFolderInput").value.trim(),
+        google_auto_sync: $("#googleAutoSyncInput").checked,
+        google_include_transcript: $("#googleIncludeTranscriptInput").checked,
+      }});
+      await loadStatus();
+      setGoogleMessage("Google OAuth client imported and saved locally. Enable the Google Drive API in that project, then choose Connect Google.", "success");
+    } catch (error) {
+      setGoogleMessage(error.message, "error");
+    } finally {
+      event.target.value = "";
+    }
   });
   $("#googleConnectBtn").addEventListener("click", async () => {
     try {

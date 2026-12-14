@@ -215,6 +215,11 @@
                 <form id="googleForm" class="panel settings-card">
           <h2>Google Docs</h2>
           <p id="googleStatus" class="muted">Google is not connected.</p>
+          <div class="button-row">
+            <a class="btn" href="https://console.cloud.google.com/auth/overview/personal" target="_blank" rel="noopener">Create Google OAuth client</a>
+            <label class="btn file-btn">Import client_secret JSON<input id="googleClientJsonInput" type="file" accept="application/json,.json" hidden></label>
+          </div>
+          <p class="field-note">Google requires the OAuth client to exist before Pocket Archive can launch sign-in. Create a Desktop app client in Personal mode, download its JSON, and import it here; Pocket Archive saves the client ID and secret locally.</p>
           <label>
             Google OAuth client ID
             <input id="googleClientIdInput" type="text" autocomplete="off" placeholder="…apps.googleusercontent.com">
@@ -252,10 +257,12 @@
           <p id="googleMessage" class="message" role="status"></p>
           <h3>One-time Google setup</h3>
           <ol class="plain-list">
-            <li>Create or select a project in Google Cloud Console and enable the <strong>Google Drive API</strong>.</li>
-            <li>Configure the OAuth consent screen. For a personal account, choose External and add yourself as a test user.</li>
-            <li>Create an OAuth client ID with application type <strong>Desktop app</strong>.</li>
-            <li>Paste its client ID and client secret here, save, then choose <strong>Connect Google</strong> and approve the narrow <code>drive.file</code> access. Pocket Archive can only access files and folders it creates.</li>
+            <li>Choose <strong>Create Google OAuth client</strong> above and sign in to Google Cloud.</li>
+            <li>Create/select a <strong>Personal mode</strong> project and choose application type <strong>Desktop app</strong>.</li>
+            <li>Download the client JSON, return here, and choose <strong>Import client_secret JSON</strong> — or paste the client ID and secret manually and save.</li>
+            <li>Enable the <strong>Google Drive API</strong> in that project if Google did not enable it automatically.</li>
+            <li>Open <strong>Google Auth Platform → Data Access</strong>, choose <strong>Add or remove scopes</strong>, add <code>https://www.googleapis.com/auth/drive.file</code>, and save. Without this scope Google connects but Drive sync fails with “insufficient authentication scopes.”</li>
+            <li>Choose <strong>Connect Google</strong> and approve the narrow <code>drive.file</code> access. Pocket Archive can only access files and folders it creates.</li>
           </ol>
         </form>
       </div>

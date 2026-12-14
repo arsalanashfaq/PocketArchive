@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.2.0"
+VERSION = "1.2.4"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()
@@ -1746,7 +1746,10 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dic
 
 
 
-GOOGLE_SCOPES = "openid email https://www.googleapis.com/auth/drive.file"
+# Request only the Drive scope. Mixing Sign-In scopes (openid/email) with a
+# Drive scope triggers Google's granular-consent screen, where Drive access
+# is an optional checkbox that can be left unticked while sign-in succeeds.
+GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.file"
 GOOGLE_SYNC_STATE: dict[str, Any] = {
     "running": False, "current": 0, "total": 0, "synced": 0, "skipped": 0,
     "errors": [], "message": "Google Docs sync has not run in this session.",
@@ -1772,6 +1775,7 @@ def google_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "include_transcript": bool(google.get("include_transcript")),
         "last_sync_at": google.get("last_sync_at"),
         "last_sync_result": google.get("last_sync_result"),
+        "granted_scopes": str(google.get("granted_scopes") or ""),
     }
 
 
@@ -1802,6 +1806,8 @@ def public_google_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "include_transcript": google["include_transcript"],
         "last_sync_at": google["last_sync_at"],
         "last_sync_result": google["last_sync_result"],
+        "granted_scopes": google["granted_scopes"],
+        "drive_scope_granted": "https://www.googleapis.com/auth/drive.file" in google["granted_scopes"].split(),
         "sync": GOOGLE_SYNC_STATE,
         "redirect_uri": google_redirect_uri(cfg),
     }
@@ -1829,7 +1835,6 @@ def google_auth_url() -> str:
         "scope": GOOGLE_SCOPES,
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "true",
         "state": state,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
@@ -1903,18 +1908,27 @@ def complete_google_oauth(code: str, state: str) -> dict[str, Any]:
     email = google["email"]
     try:
         profile = http_json_request(
-            "https://openidconnect.googleapis.com/v1/userinfo",
+            "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)",
             headers={"Authorization": f"Bearer {access_token}"},
         )
-        email = str(profile.get("email") or email)
+        email = str((profile.get("user") or {}).get("emailAddress") or email)
     except Exception:
         pass
-    return save_google_settings({
+    granted_scopes = str(token.get("scope") or "")
+    saved = save_google_settings({
         "access_token": access_token,
         "refresh_token": refresh_token,
         "access_token_expires_at": time.time() + int(token.get("expires_in") or 3600),
         "email": email,
+        "granted_scopes": granted_scopes,
     })
+    if granted_scopes and "https://www.googleapis.com/auth/drive.file" not in granted_scopes.split():
+        raise ValueError(
+            "Google connected, but did not grant Drive access. In Google Cloud, enable the Google Drive API, "
+            "open Google Auth Platform → Data Access, add https://www.googleapis.com/auth/drive.file, save, "
+            "then Disconnect and Connect Google again in Pocket Archive."
+        )
+    return saved
 
 
 def google_access_token() -> str:
@@ -1932,10 +1946,13 @@ def google_access_token() -> str:
     access_token = str(token.get("access_token") or "")
     if not access_token:
         raise ValueError("Google did not return an access token. Reconnect Google in Settings.")
-    save_google_settings({
+    updates = {
         "access_token": access_token,
         "access_token_expires_at": time.time() + int(token.get("expires_in") or 3600),
-    })
+    }
+    if token.get("scope"):
+        updates["granted_scopes"] = str(token["scope"])
+    save_google_settings(updates)
     return access_token
 
 
@@ -2275,6 +2292,17 @@ def sync_all_to_google(folder: str | None = None) -> dict[str, Any]:
         and (not folder or safe_folder_name(record.get("local_folder") or "Inbox") == folder)
     ]
     client = GoogleDriveClient()
+    google = google_settings()
+    if google["granted_scopes"] and "https://www.googleapis.com/auth/drive.file" not in google["granted_scopes"].split():
+        message = (
+            "Google did not grant Drive access. Enable the Google Drive API, add "
+            "https://www.googleapis.com/auth/drive.file under Google Auth Platform → Data Access, "
+            "then Disconnect and Connect Google again."
+        )
+        set_google_sync_state(running=False, current=0, total=len(records), synced=0, skipped=0,
+                              errors=[message], message=message, finished_at=now_iso())
+        return {"ok": False, "total": len(records), "synced": 0, "skipped": 0,
+                "errors": [message], "finished_at": now_iso()}
     set_google_sync_state(
         running=True, current=0, total=len(records), synced=0, skipped=0,
         errors=[], message=f"Syncing {len(records)} recording(s) to Google Docs…",
@@ -2293,6 +2321,13 @@ def sync_all_to_google(folder: str | None = None) -> dict[str, Any]:
                     synced += 1
             except Exception as exc:
                 errors.append(f"{meta.get('title')}: {exc}")
+                if "insufficient authentication scopes" in str(exc).lower() or "has not been used in project" in str(exc).lower():
+                    errors.append(
+                        "Stopped early: enable the Google Drive API in the OAuth client's project. "
+                        "If the drive.file scope was missing, also add it under Google Auth Platform → Data Access, "
+                        "then Disconnect and Connect Google again."
+                    )
+                    break
             set_google_sync_state(synced=synced, skipped=skipped, errors=errors[-50:])
         result = {
             "ok": not errors, "total": len(records), "synced": synced,
@@ -2421,7 +2456,19 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     return self.send_error_json(str(exc), 400)
             if path == "/api/google/disconnect":
-                save_google_settings({"refresh_token": "", "access_token": "", "access_token_expires_at": 0, "email": ""})
+                google = google_settings()
+                token_to_revoke = google["refresh_token"] or google["access_token"]
+                if token_to_revoke:
+                    try:
+                        http_json_request(
+                            "https://oauth2.googleapis.com/revoke",
+                            method="POST",
+                            data=urllib.parse.urlencode({"token": token_to_revoke}).encode(),
+                            headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        )
+                    except Exception:
+                        pass
+                save_google_settings({"refresh_token": "", "access_token": "", "access_token_expires_at": 0, "email": "", "granted_scopes": ""})
                 return self.send_json({"ok": True, "message": "Google disconnected. Docs already created in Drive were not deleted."})
             if path == "/api/google/sync":
                 body = self.read_json_body()

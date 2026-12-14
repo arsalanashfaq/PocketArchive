@@ -154,13 +154,16 @@ Each Doc contains the summary, action items, mind-map outline, and your local no
 
 Google requires each local app to use its own OAuth client, so setup is one-time:
 
-1. In Google Cloud Console, create or select a project.
-2. Enable the **Google Drive API**.
-3. Configure the OAuth consent screen. For a personal Google account, choose **External** and add yourself as a test user.
-4. Create an OAuth client ID with application type **Desktop app**.
-5. In Pocket Archive **Settings → Google Docs**, paste the client ID and client secret, save, choose **Connect Google**, and approve access.
+1. In Pocket Archive **Settings → Google Docs**, choose **Create Google OAuth client**.
+2. In Google Cloud, create/select a **Personal mode** project and choose application type **Desktop app**.
+3. Download the client JSON, return to Pocket Archive, and choose **Import client_secret JSON**. You can also paste the client ID and secret manually.
+4. Enable the **Google Drive API** in that project if Google did not enable it automatically.
+5. Open **Google Auth Platform → Data Access**, choose **Add or remove scopes**, add `https://www.googleapis.com/auth/drive.file`, and save. Without this scope, Google sign-in can succeed while Drive sync fails with “insufficient authentication scopes.”
+6. Choose **Connect Google** and approve access. If you already connected without the scope, add it, then Disconnect and Connect Google again so Google mints a new token.
 
-Pocket Archive requests only `openid`, `email`, and the narrow `https://www.googleapis.com/auth/drive.file` scope. That lets it create and update the folders and Docs it creates; it does not grant access to the rest of your Drive. OAuth tokens and the client secret stay in the local `config.json` beside `server.py`; never commit or share that file. Disconnecting removes the saved Google tokens locally but does not delete Docs already created.
+Google requires the OAuth client to exist before an app can launch OAuth sign-in; signing in with a Google username/password authorizes that client but does not create or return a client ID/secret.
+
+Pocket Archive requests only the narrow `https://www.googleapis.com/auth/drive.file` scope. That lets it create and update the folders and Docs it creates; it does not grant access to the rest of your Drive. OAuth tokens and the client secret stay in the local `config.json` beside `server.py`; never commit or share that file. Disconnecting removes the saved Google tokens locally but does not delete Docs already created.
 
 ## Settings and privacy
 
