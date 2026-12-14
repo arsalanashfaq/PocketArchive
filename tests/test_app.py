@@ -46,6 +46,14 @@ DETAIL = {
                         {"id": "a1", "task": "Review folders", "assignee": "Mina", "completed": False}
                     ]
                 },
+                "mindMap": {
+                    "type": "mind_map",
+                    "nodes": [
+                        {"node_id": "root", "parent_node_id": "", "title": "Quarterly Planning", "color": "#ea580c"},
+                        {"node_id": "decisions", "parent_node_id": "root", "title": "Decisions", "color": "#2563eb"},
+                        {"node_id": "keep", "parent_node_id": "decisions", "title": "Keep local copies", "color": "#16a34a"},
+                    ],
+                },
             }
         }
     },
@@ -260,6 +268,41 @@ class PocketArchiveTests(unittest.TestCase):
         self.assertTrue(imported["has_transcript"])
         metadata = json.loads((Path(imported["_dir"]) / "metadata.json").read_text())
         self.assertEqual(metadata["source"], "import")
+
+    def test_mind_map_and_google_doc_sync(self):
+        server.sync_recordings(client=FakeClient(DETAIL))
+        record = server.find_record(DETAIL["id"], self.root)
+        public = server.public_record(record, self.root, include_content=True)
+        self.assertTrue(public["has_mind_map"])
+        self.assertEqual(public["mind_map"]["nodes"][1]["title"], "Decisions")
+        self.assertIn("Keep local copies", server.mind_map_outline_html(public["mind_map"]))
+
+        class FakeDrive:
+            def __init__(self):
+                self.paths = []
+                self.uploads = []
+
+            def ensure_folder_path(self, parts):
+                self.paths.append(parts)
+                return "folder-123"
+
+            def upload_google_doc(self, **kwargs):
+                self.uploads.append(kwargs)
+                return {
+                    "id": "doc-123",
+                    "webViewLink": "https://docs.google.com/document/d/doc-123/edit",
+                    "parents": [kwargs["parent_id"]],
+                }
+
+        drive = FakeDrive()
+        updated = server.sync_recording_to_google(record, self.root, drive, force=True)
+        self.assertEqual(drive.paths[0][1:], ["Work", "2026", "2026-12"])
+        self.assertIn("Keep local copies forever", drive.uploads[0]["html_body"])
+        self.assertIn("Mind map", drive.uploads[0]["html_body"])
+        self.assertEqual(updated["google_doc_id"], "doc-123")
+        skipped = server.sync_recording_to_google(updated, self.root, drive)
+        self.assertTrue(skipped["_google_skipped"])
+        self.assertEqual(len(drive.uploads), 1)
 
 
 if __name__ == "__main__":

@@ -208,10 +208,56 @@
             <li><code>audio.mp3</code> (or Pocket’s original format)</li>
             <li><code>summary.md</code> and <code>action-items.md</code></li>
             <li><code>transcript.md</code>, <code>transcript.txt</code>, and <code>transcript.json</code></li>
-            <li><code>metadata.json</code>, <code>pocket.json</code>, and your <code>notes.md</code></li>
+            <li><code>metadata.json</code>, <code>pocket.json</code>, <code>mind-map.json</code> when Pocket provides one, and your <code>notes.md</code></li>
           </ul>
           <p class="muted">Folders are organized as <code>Folder / Year / Month / Recording</code>. Back up the archive folder with Time Machine or your usual backup and the library is yours independent of Pocket.</p>
         </div>
+                <form id="googleForm" class="panel settings-card">
+          <h2>Google Docs</h2>
+          <p id="googleStatus" class="muted">Google is not connected.</p>
+          <label>
+            Google OAuth client ID
+            <input id="googleClientIdInput" type="text" autocomplete="off" placeholder="…apps.googleusercontent.com">
+          </label>
+          <label>
+            Google OAuth client secret
+            <input id="googleClientSecretInput" type="password" autocomplete="off" placeholder="Leave blank to keep the saved secret">
+            <span id="googleSecretState" class="field-note"></span>
+          </label>
+          <label>
+            Google Drive root folder
+            <input id="googleRootFolderInput" type="text" placeholder="Pocket Archive">
+            <span class="field-note">Docs are organized as Root / Local folder / Year / Month.</span>
+          </label>
+          <label class="check-row">
+            <input id="googleAutoSyncInput" type="checkbox">
+            <span>Sync to Google Docs after each Pocket sync</span>
+          </label>
+          <label class="check-row">
+            <input id="googleIncludeTranscriptInput" type="checkbox">
+            <span>Include the full transcript in each Google Doc</span>
+          </label>
+          <div class="button-row">
+            <button class="btn primary" type="submit">Save Google settings</button>
+            <button class="btn" type="button" id="googleConnectBtn">Connect Google</button>
+            <button class="btn danger-outline" type="button" id="googleDisconnectBtn">Disconnect</button>
+          </div>
+          <div class="button-row vertical">
+            <button class="btn primary" type="button" id="googleSyncAllBtn">Sync all summaries to Google Docs</button>
+            <button class="btn" type="button" id="googleSyncFolderBtn">Sync selected folder to Google Docs</button>
+            <a class="btn hidden" id="googleRootLink" target="_blank" rel="noopener">Open Google Drive folder</a>
+          </div>
+          <p id="googleSyncDetail" class="muted"></p>
+          <ul id="googleSyncErrors" class="sync-errors hidden"></ul>
+          <p id="googleMessage" class="message" role="status"></p>
+          <h3>One-time Google setup</h3>
+          <ol class="plain-list">
+            <li>Create or select a project in Google Cloud Console and enable the <strong>Google Drive API</strong>.</li>
+            <li>Configure the OAuth consent screen. For a personal account, choose External and add yourself as a test user.</li>
+            <li>Create an OAuth client ID with application type <strong>Desktop app</strong>.</li>
+            <li>Paste its client ID and client secret here, save, then choose <strong>Connect Google</strong> and approve the narrow <code>drive.file</code> access. Pocket Archive can only access files and folders it creates.</li>
+          </ol>
+        </form>
       </div>
     </section>
 

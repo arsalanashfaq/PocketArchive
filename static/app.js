@@ -255,7 +255,31 @@ function renderStatus() {
     ? `Home-network access is selected. After restarting, open ${status.network_url || "the Mac's LAN address"} from another device on your Wi-Fi. There is no login.`
     : `This computer only: ${status.local_url || "http://127.0.0.1:8766"}. Choose Home network, save, and restart to use ${status.network_url || "the Mac's LAN address"} from another device. There is no login on the home network.`;
 
-  if ((sync.running || (status.compression || {}).running) && !state.syncTimer) {
+  const google = status.google || {};
+  $("#googleStatus").textContent = google.connected
+    ? `Connected to Google${google.email ? ` as ${google.email}` : ""}. Docs go to ${google.root_folder_name || "Pocket Archive"} / Local folder / Year / Month.`
+    : google.configured
+      ? "Google OAuth credentials are saved. Choose Connect Google to authorize access."
+      : "Google is not connected. Add OAuth credentials from your Google Cloud project to begin.";
+  if (document.activeElement !== $("#googleClientIdInput")) $("#googleClientIdInput").value = google.client_id || "";
+  $("#googleSecretState").textContent = google.client_secret_saved ? "A client secret is saved locally." : "No client secret saved yet.";
+  if (document.activeElement !== $("#googleRootFolderInput")) $("#googleRootFolderInput").value = google.root_folder_name || "Pocket Archive";
+  $("#googleAutoSyncInput").checked = Boolean(google.auto_sync);
+  $("#googleIncludeTranscriptInput").checked = Boolean(google.include_transcript);
+  $("#googleConnectBtn").disabled = !google.configured;
+  $("#googleDisconnectBtn").disabled = !google.connected;
+  $("#googleSyncAllBtn").disabled = !google.connected || Boolean(google.sync?.running);
+  $("#googleSyncFolderBtn").disabled = !google.connected || Boolean(google.sync?.running);
+  $("#googleSyncAllBtn").textContent = google.sync?.running ? "Syncing to Google Docs…" : "Sync all summaries to Google Docs";
+  $("#googleSyncDetail").textContent = google.sync?.message || "";
+  const googleErrors = google.sync?.errors || [];
+  $("#googleSyncErrors").innerHTML = googleErrors.map((error) => `<li>${esc(error)}</li>`).join("");
+  $("#googleSyncErrors").classList.toggle("hidden", !googleErrors.length);
+  const googleRootLink = $("#googleRootLink");
+  googleRootLink.href = google.root_folder_url || "#";
+  googleRootLink.classList.toggle("hidden", !google.root_folder_url);
+
+  if ((sync.running || (status.compression || {}).running || google.sync?.running) && !state.syncTimer) {
     state.wasSyncing = true;
     state.syncTimer = setInterval(pollSync, 1200);
   }
@@ -264,7 +288,7 @@ function renderStatus() {
 async function pollSync() {
   try {
     await loadStatus();
-    if (!state.status.sync.running && !(state.status.compression || {}).running) {
+    if (!state.status.sync.running && !(state.status.compression || {}).running && !state.status.google?.sync?.running) {
       clearInterval(state.syncTimer);
       state.syncTimer = null;
       await loadRecordings();
@@ -404,6 +428,8 @@ function renderDetail() {
       <button class="btn" id="copyTranscriptBtn">Copy transcript</button>
       <button class="btn" id="revealBtn">Reveal folder</button>
       ${!isTrash ? `<button class="btn" id="refreshPocketBtn">Refresh from Pocket (replace audio)</button>` : ""}
+      ${!isTrash ? `<button class="btn" id="googleSyncBtn">${record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs"}</button>` : ""}
+      ${record.google_doc_url ? `<a class="btn" href="${esc(record.google_doc_url)}" target="_blank" rel="noopener">Open Google Doc</a>` : ""}
     </div>
 
     <div class="organize-grid">
@@ -425,7 +451,7 @@ function renderDetail() {
     </div>
 
     <div class="tabs" role="tablist">
-      ${[["summary", "Summary"], ["actions", `Action items (${(record.action_items || []).length})`], ["transcript", "Transcript"], ["notes", "My notes"]].map(([key, label]) => `
+      ${[["summary", "Summary"], ["mindmap", "Mind map"], ["actions", `Action items (${(record.action_items || []).length})`], ["transcript", "Transcript"], ["notes", "My notes"]].map(([key, label]) => `
         <button class="tab-btn ${state.detailTab === key ? "active" : ""}" data-tab="${key}">${label}</button>`).join("")}
     </div>
     <div id="detailTabContent"></div>
@@ -480,6 +506,23 @@ function renderDetail() {
       refreshPocketBtn.textContent = "Refresh from Pocket (replace audio)";
     }
   });
+  const googleSyncBtn = $("#googleSyncBtn");
+  if (googleSyncBtn) googleSyncBtn.addEventListener("click", async () => {
+    googleSyncBtn.disabled = true;
+    googleSyncBtn.textContent = "Syncing to Google Docs…";
+    try {
+      const data = await api(`/api/recordings/${encodeURIComponent(record.id)}/google-sync`, { method: "POST", json: { force: true } });
+      state.selected = data.recording;
+      await loadStatus();
+      await loadRecordings();
+      renderDetail();
+      toast(data.message || "Synced to Google Docs.");
+    } catch (error) {
+      toast(error.message);
+      googleSyncBtn.disabled = false;
+      googleSyncBtn.textContent = record.google_doc_id ? "Update Google Doc" : "Sync to Google Docs";
+    }
+  });
   $("#saveOrganizeBtn").addEventListener("click", async () => {
     await updateSelected({
       local_folder: $("#moveFolderSelect").value,
@@ -517,6 +560,59 @@ function renderDetail() {
   renderDetailTab();
 }
 
+
+function mindMapRoots(record) {
+  const nodes = record.mind_map?.nodes || [];
+  if (nodes.length) {
+    const byId = new Map(nodes.map((node) => [String(node.node_id), { ...node, children: [] }]));
+    const roots = [];
+    byId.forEach((node) => {
+      const parent = byId.get(String(node.parent_node_id || ""));
+      if (parent && parent !== node) parent.children.push(node);
+      else roots.push(node);
+    });
+    return { roots, source: "Pocket mind map" };
+  }
+  const root = { title: record.title || "Recording", color: "#ea580c", children: [] };
+  let current = null;
+  String(record.summary_markdown || "").split("\n").forEach((line) => {
+    const heading = line.match(/^#{2,4}\s+(.+)$/);
+    const bullet = line.match(/^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/);
+    if (heading && !/^summary$/i.test(heading[1].trim())) {
+      current = { title: heading[1].replace(/\*\*/g, "").trim(), children: [] };
+      root.children.push(current);
+    } else if (bullet) {
+      const text = bullet[1].replace(/\*\*/g, "").trim();
+      if (!text) return;
+      if (!current) {
+        current = { title: "Key points", children: [] };
+        root.children.push(current);
+      }
+      if (current.children.length < 8) current.children.push({ title: text, children: [] });
+    }
+  });
+  if ((record.action_items || []).length) {
+    root.children.push({
+      title: "Action items",
+      children: record.action_items.slice(0, 8).map((action) => ({ title: action.text, children: [] })),
+    });
+  }
+  return { roots: root.children.length ? [root] : [], source: "Generated from the summary" };
+}
+
+function renderMindMap(record) {
+  const { roots, source } = mindMapRoots(record);
+  if (!roots.length) return `<p class="muted">No mind map or summary outline is available for this recording yet.</p>`;
+  const renderNode = (node, depth = 0) => `
+    <li class="mind-node depth-${Math.min(depth, 4)}">
+      <details ${depth < 2 ? "open" : ""}>
+        <summary><span class="mind-dot" style="background:${esc(node.color || "#ea580c")}"></span><span>${esc(node.title)}</span>${node.children?.length ? `<small>${node.children.length}</small>` : ""}</summary>
+        ${node.children?.length ? `<ul>${node.children.map((child) => renderNode(child, depth + 1)).join("")}</ul>` : ""}
+      </details>
+    </li>`;
+  return `<div class="mind-map-wrap"><p class="muted small">${esc(source)} · click a branch to expand or collapse it.</p><ul class="mind-map">${roots.map((root) => renderNode(root)).join("")}</ul></div>`;
+}
+
 function renderDetailTab() {
   const record = state.selected;
   const container = $("#detailTabContent");
@@ -525,6 +621,10 @@ function renderDetailTab() {
     container.innerHTML = record.summary_markdown
       ? `<article class="markdown">${markdownToHtml(record.summary_markdown)}</article>`
       : `<p class="muted">No summary has been downloaded for this recording yet. Pocket may still be processing it, the plan may not include it, or it may have expired before the first sync.</p>`;
+    return;
+  }
+  if (state.detailTab === "mindmap") {
+    container.innerHTML = renderMindMap(record);
     return;
   }
   if (state.detailTab === "actions") {
@@ -786,6 +886,52 @@ async function init() {
     $("#apiKeyInput").value = "";
     await loadStatus();
     setSettingsMessage("Saved API key removed. Your local archive was not changed.", "success");
+  });
+
+  const setGoogleMessage = (message, kind = "") => {
+    const el = $("#googleMessage");
+    el.textContent = message;
+    el.className = `message ${kind}`;
+  };
+  $("#googleForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/settings", { method: "POST", json: {
+        google_client_id: $("#googleClientIdInput").value.trim(),
+        google_client_secret: $("#googleClientSecretInput").value.trim(),
+        google_root_folder_name: $("#googleRootFolderInput").value.trim(),
+        google_auto_sync: $("#googleAutoSyncInput").checked,
+        google_include_transcript: $("#googleIncludeTranscriptInput").checked,
+      }});
+      $("#googleClientSecretInput").value = "";
+      await loadStatus();
+      setGoogleMessage("Google settings saved. Choose Connect Google to authorize access.", "success");
+    } catch (error) { setGoogleMessage(error.message, "error"); }
+  });
+  $("#googleConnectBtn").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/google/auth-url", { method: "POST", json: {} });
+      window.open(data.url, "_blank", "noopener");
+      setGoogleMessage("Approve access in the Google tab, then return here and refresh Settings status by reloading Pocket Archive.");
+    } catch (error) { setGoogleMessage(error.message, "error"); }
+  });
+  $("#googleDisconnectBtn").addEventListener("click", async () => {
+    if (!confirm("Disconnect Google? Docs already created in Drive will not be deleted.")) return;
+    const data = await api("/api/google/disconnect", { method: "POST", json: {} });
+    await loadStatus();
+    setGoogleMessage(data.message, "success");
+  });
+  const startGoogleSync = async (folder) => {
+    try {
+      const data = await api("/api/google/sync", { method: "POST", json: { folder: folder || "" } });
+      setGoogleMessage(data.started ? "Google Docs sync started." : "Google Docs sync is already running.", "success");
+      await loadStatus();
+    } catch (error) { setGoogleMessage(error.message, "error"); }
+  };
+  $("#googleSyncAllBtn").addEventListener("click", () => startGoogleSync(""));
+  $("#googleSyncFolderBtn").addEventListener("click", () => {
+    if (!state.folder) { setGoogleMessage("Select a folder in the Library first, then return to Settings.", "error"); return; }
+    startGoogleSync(state.folder);
   });
   $("#settingsForm").addEventListener("submit", async (event) => {
     event.preventDefault();

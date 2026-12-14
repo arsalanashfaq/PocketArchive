@@ -16,6 +16,7 @@ For each recording, Pocket Archive saves a folder containing as many of these as
 - `transcript.md`, `transcript.txt`, and `transcript.json`
 - `metadata.json` and `pocket.json` (Pocket's response, with expiring audio URLs removed)
 - `notes.md` for your own notes
+- `mind-map.json` when Pocket provides a mind map
 
 Recordings are organized as:
 
@@ -131,15 +132,40 @@ Pocket Archive can only retrieve material Pocket still makes available to your a
 - Play audio with speed controls and ±15 second jumps.
 - Click a transcript segment to jump the audio to that moment.
 - Check off action items locally.
+- View Pocket mind maps in the **Mind map** tab; when Pocket does not provide one, Pocket Archive builds a collapsible outline from the summary and action items.
 - Add private notes saved as `notes.md` in the recording folder.
 - Download a recording bundle, summary, transcript, or audio file.
 - Reveal the recording's folder in Finder (macOS), Explorer (Windows), or your file manager (Linux).
 - Import exported Pocket audio/summary/transcript files manually if API access is unavailable on your plan.
 
+## Google Docs integration
+
+Pocket Archive can mirror each summary into Google Drive as a native Google Doc, organized as:
+
+```text
+Pocket Archive/
+  <local folder>/
+    <year>/
+      <year-month>/
+        YYYY-MM-DD — Recording title
+```
+
+Each Doc contains the summary, action items, mind-map outline, and your local notes. Including the full transcript is optional in Settings. Re-syncing updates the same Google Doc instead of creating duplicates, and moving a recording to another local folder moves its Doc on the next Google sync. You can sync one recording from its detail view, sync the selected folder, sync everything, or enable automatic Google sync after each Pocket sync.
+
+Google requires each local app to use its own OAuth client, so setup is one-time:
+
+1. In Google Cloud Console, create or select a project.
+2. Enable the **Google Drive API**.
+3. Configure the OAuth consent screen. For a personal Google account, choose **External** and add yourself as a test user.
+4. Create an OAuth client ID with application type **Desktop app**.
+5. In Pocket Archive **Settings → Google Docs**, paste the client ID and client secret, save, choose **Connect Google**, and approve access.
+
+Pocket Archive requests only `openid`, `email`, and the narrow `https://www.googleapis.com/auth/drive.file` scope. That lets it create and update the folders and Docs it creates; it does not grant access to the rest of your Drive. OAuth tokens and the client secret stay in the local `config.json` beside `server.py`; never commit or share that file. Disconnecting removes the saved Google tokens locally but does not delete Docs already created.
+
 ## Settings and privacy
 
 - Default access is `127.0.0.1` only: this computer, not your home network. To use it from a phone or another computer on your Wi-Fi, choose **Settings → Access → Home network**, save, and restart Pocket Archive. Settings and the startup banner show the LAN URL (for example `http://192.168.1.50:8766`). There is no login in home-network mode, so anyone on that network can open the archive.
-- The API key is stored in `config.json` beside `server.py`, with owner-only permissions where the operating system supports them. Do not share that file or commit it to Git.
+- The Pocket API key and any Google OAuth client secret/tokens are stored in `config.json` beside `server.py`, with owner-only permissions where the operating system supports them. Do not share that file or commit it to Git.
 - The default archive is `~/PocketArchive`. Back it up with Time Machine or your normal backup.
 - Home-network access can be enabled in Settings, but there is no login. Anyone on the LAN could then read the archive, so leave it off unless you specifically want phone/tablet access at home.
 - Moving a recording to Pocket Archive trash only affects the local copy. It does not change Pocket, and sync will not recreate it until you restore it.

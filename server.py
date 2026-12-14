@@ -10,12 +10,15 @@ removes the cloud copy.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import io
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -35,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Pocket Archive"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("POCKET_ARCHIVE_CONFIG", APP_DIR / "config.json")).expanduser()
@@ -157,6 +160,7 @@ def default_config() -> dict[str, Any]:
         "port": DEFAULT_PORT,
         "last_sync_at": None,
         "last_sync_result": None,
+        "google": {},
     }
 
 
@@ -772,12 +776,15 @@ def public_record(meta: dict[str, Any], root: Path, include_content: bool = Fals
     out["has_audio"] = "audio" in file_info
     out["has_summary"] = bool(meta.get("has_summary")) and "summary" in file_info
     out["has_transcript"] = bool(meta.get("has_transcript")) and "transcript" in file_info
+    out["has_mind_map"] = "mind_map" in file_info
     if include_content:
         out["summary_markdown"] = str(meta.get("summary_markdown") or "") or read_text_file(
             record_dir / str(files.get("summary") or "summary.md")
         )
         out["transcript_text"] = read_text_file(record_dir / str(files.get("transcript_text") or "transcript.txt"))
         out["notes"] = read_text_file(record_dir / "notes.md")
+        mind_map_path = record_dir / str(files.get("mind_map") or "mind-map.json")
+        out["mind_map"] = normalize_mind_map(read_json(mind_map_path, None)) if mind_map_path.exists() else None
     return out
 
 
@@ -807,7 +814,9 @@ def recording_folder(root: Path, local_folder: str, recording_at: str | None, ti
 def merge_local_state(old: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
     if not old:
         return new
-    for key in ("favorite", "local_folder", "local_tags", "local_title", "trashed_at", "original_local_folder"):
+    for key in ("favorite", "local_folder", "local_tags", "local_title", "trashed_at", "original_local_folder",
+                "google_doc_id", "google_doc_url", "google_folder_id", "google_folder_path",
+                "google_content_hash", "google_synced_at"):
         if key in old:
             new[key] = old[key]
     if new.get("local_title"):
@@ -1321,6 +1330,8 @@ def sync_recordings(
             "warnings": warnings[-50:],
         }
         save_config(cfg)
+        if google_settings(cfg)["auto_sync"] and google_settings(cfg)["refresh_token"]:
+            start_google_sync_async()
         set_sync_state(
             running=False,
             phase="done",
@@ -1734,6 +1745,590 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dic
     return fields, files
 
 
+
+GOOGLE_SCOPES = "openid email https://www.googleapis.com/auth/drive.file"
+GOOGLE_SYNC_STATE: dict[str, Any] = {
+    "running": False, "current": 0, "total": 0, "synced": 0, "skipped": 0,
+    "errors": [], "message": "Google Docs sync has not run in this session.",
+    "finished_at": None,
+}
+_GOOGLE_OAUTH_PENDING: dict[str, Any] = {}
+
+
+def google_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = cfg or load_config()
+    google = cfg.get("google") if isinstance(cfg.get("google"), dict) else {}
+    return {
+        "client_id": str(google.get("client_id") or ""),
+        "client_secret": str(google.get("client_secret") or ""),
+        "refresh_token": str(google.get("refresh_token") or ""),
+        "access_token": str(google.get("access_token") or ""),
+        "access_token_expires_at": float(google.get("access_token_expires_at") or 0),
+        "email": str(google.get("email") or ""),
+        "root_folder_name": str(google.get("root_folder_name") or "Pocket Archive"),
+        "root_folder_id": str(google.get("root_folder_id") or ""),
+        "folder_ids": dict(google.get("folder_ids") or {}),
+        "auto_sync": bool(google.get("auto_sync")),
+        "include_transcript": bool(google.get("include_transcript")),
+        "last_sync_at": google.get("last_sync_at"),
+        "last_sync_result": google.get("last_sync_result"),
+    }
+
+
+def save_google_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    cfg = load_config()
+    google = google_settings(cfg)
+    google.update(updates)
+    cfg["google"] = google
+    save_config(cfg)
+    return google
+
+
+def public_google_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    google = google_settings(cfg)
+    return {
+        "configured": bool(google["client_id"] and google["client_secret"]),
+        "connected": bool(google["refresh_token"]),
+        "email": google["email"],
+        "client_id": google["client_id"],
+        "client_secret_saved": bool(google["client_secret"]),
+        "root_folder_name": google["root_folder_name"],
+        "root_folder_id": google["root_folder_id"],
+        "root_folder_url": (
+            f"https://drive.google.com/drive/folders/{google['root_folder_id']}"
+            if google["root_folder_id"] else ""
+        ),
+        "auto_sync": google["auto_sync"],
+        "include_transcript": google["include_transcript"],
+        "last_sync_at": google["last_sync_at"],
+        "last_sync_result": google["last_sync_result"],
+        "sync": GOOGLE_SYNC_STATE,
+        "redirect_uri": google_redirect_uri(cfg),
+    }
+
+
+def google_redirect_uri(cfg: dict[str, Any] | None = None) -> str:
+    cfg = cfg or load_config()
+    return f"http://127.0.0.1:{int(cfg.get('port') or DEFAULT_PORT)}/oauth/google/callback"
+
+
+def google_auth_url() -> str:
+    cfg = load_config()
+    google = google_settings(cfg)
+    if not google["client_id"] or not google["client_secret"]:
+        raise ValueError("Add your Google OAuth client ID and client secret first.")
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = secrets.token_urlsafe(32)
+    _GOOGLE_OAUTH_PENDING.clear()
+    _GOOGLE_OAUTH_PENDING.update({"state": state, "verifier": verifier, "created_at": time.time()})
+    params = {
+        "client_id": google["client_id"],
+        "redirect_uri": google_redirect_uri(cfg),
+        "response_type": "code",
+        "scope": GOOGLE_SCOPES,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
+
+
+def http_json_request(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> dict[str, Any]:
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=https_context()) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            payload = {}
+        message = (
+            payload.get("error_description")
+            or (payload.get("error") or {}).get("message")
+            or payload.get("error")
+            or raw.decode("utf-8", errors="replace")[:500]
+            or str(exc)
+        )
+        raise PocketAPIError(f"Google request failed: {message}", status=exc.code) from exc
+    if not raw:
+        return {}
+    payload = json.loads(raw.decode("utf-8"))
+    return payload if isinstance(payload, dict) else {"items": payload}
+
+
+def google_token_request(form: dict[str, str]) -> dict[str, Any]:
+    return http_json_request(
+        "https://oauth2.googleapis.com/token",
+        method="POST",
+        data=urllib.parse.urlencode(form).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+
+def complete_google_oauth(code: str, state: str) -> dict[str, Any]:
+    if not code:
+        raise ValueError("Google did not return an authorization code.")
+    if not _GOOGLE_OAUTH_PENDING or state != _GOOGLE_OAUTH_PENDING.get("state"):
+        raise ValueError("Google sign-in state did not match. Start Connect Google again from Settings.")
+    if time.time() - float(_GOOGLE_OAUTH_PENDING.get("created_at") or 0) > 900:
+        raise ValueError("Google sign-in expired. Start Connect Google again from Settings.")
+    cfg = load_config()
+    google = google_settings(cfg)
+    token = google_token_request({
+        "code": code,
+        "client_id": google["client_id"],
+        "client_secret": google["client_secret"],
+        "redirect_uri": google_redirect_uri(cfg),
+        "grant_type": "authorization_code",
+        "code_verifier": str(_GOOGLE_OAUTH_PENDING.get("verifier") or ""),
+    })
+    _GOOGLE_OAUTH_PENDING.clear()
+    access_token = str(token.get("access_token") or "")
+    refresh_token = str(token.get("refresh_token") or google["refresh_token"])
+    if not access_token or not refresh_token:
+        raise ValueError("Google did not return the tokens Pocket Archive needs. Try Connect Google again and approve access.")
+    email = google["email"]
+    try:
+        profile = http_json_request(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        email = str(profile.get("email") or email)
+    except Exception:
+        pass
+    return save_google_settings({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "access_token_expires_at": time.time() + int(token.get("expires_in") or 3600),
+        "email": email,
+    })
+
+
+def google_access_token() -> str:
+    google = google_settings()
+    if not google["client_id"] or not google["client_secret"] or not google["refresh_token"]:
+        raise ValueError("Connect Google in Settings first.")
+    if google["access_token"] and google["access_token_expires_at"] > time.time() + 60:
+        return google["access_token"]
+    token = google_token_request({
+        "client_id": google["client_id"],
+        "client_secret": google["client_secret"],
+        "refresh_token": google["refresh_token"],
+        "grant_type": "refresh_token",
+    })
+    access_token = str(token.get("access_token") or "")
+    if not access_token:
+        raise ValueError("Google did not return an access token. Reconnect Google in Settings.")
+    save_google_settings({
+        "access_token": access_token,
+        "access_token_expires_at": time.time() + int(token.get("expires_in") or 3600),
+    })
+    return access_token
+
+
+class GoogleDriveClient:
+    def __init__(self, access_token: str | None = None):
+        self.access_token = access_token or google_access_token()
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+        content_type: str = "application/json",
+    ) -> dict[str, Any]:
+        return http_json_request(
+            url,
+            method=method,
+            data=data,
+            headers={"Authorization": f"Bearer {self.access_token}", "Content-Type": content_type},
+            timeout=120,
+        )
+
+    def find_folder(self, name: str, parent_id: str | None) -> str | None:
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+        query = (
+            f"name = '{escaped}' and mimeType = 'application/vnd.google-apps.folder' "
+            "and trashed = false"
+        )
+        if parent_id:
+            query += f" and '{parent_id}' in parents"
+        params = urllib.parse.urlencode({
+            "q": query, "fields": "files(id,name,parents)", "pageSize": "10",
+            "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
+        })
+        payload = self.request(f"https://www.googleapis.com/drive/v3/files?{params}")
+        files = payload.get("files") or []
+        return str(files[0]["id"]) if files else None
+
+    def create_folder(self, name: str, parent_id: str | None) -> str:
+        metadata: dict[str, Any] = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+        if parent_id:
+            metadata["parents"] = [parent_id]
+        payload = self.request(
+            "https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink&supportsAllDrives=true",
+            method="POST",
+            data=json.dumps(metadata).encode(),
+        )
+        return str(payload["id"])
+
+    def ensure_folder_path(self, parts: list[str]) -> str:
+        google = google_settings()
+        folder_ids = dict(google["folder_ids"])
+        parent_id: str | None = None
+        path_key = ""
+        for part in parts:
+            clean = safe_folder_name(part, fallback="Untitled")
+            path_key = f"{path_key}/{clean}" if path_key else clean
+            cached = folder_ids.get(path_key)
+            if cached:
+                parent_id = str(cached)
+                continue
+            found = self.find_folder(clean, parent_id)
+            parent_id = found or self.create_folder(clean, parent_id)
+            folder_ids[path_key] = parent_id
+        save_google_settings({
+            "folder_ids": folder_ids,
+            "root_folder_id": folder_ids.get(parts[0], "") if parts else "",
+        })
+        return str(parent_id or "")
+
+    def upload_google_doc(
+        self,
+        *,
+        title: str,
+        html_body: str,
+        parent_id: str,
+        existing_id: str | None = None,
+    ) -> dict[str, Any]:
+        boundary = "pocket-archive-" + secrets.token_hex(16)
+        metadata: dict[str, Any] = {"name": title, "mimeType": "application/vnd.google-apps.document"}
+        if not existing_id:
+            metadata["parents"] = [parent_id]
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            f"{json.dumps(metadata)}\r\n"
+            f"--{boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n"
+            f"{html_body}\r\n--{boundary}--\r\n"
+        ).encode()
+        if existing_id:
+            url = (
+                f"https://www.googleapis.com/upload/drive/v3/files/{urllib.parse.quote(existing_id)}"
+                "?uploadType=multipart&fields=id,name,webViewLink,parents&supportsAllDrives=true"
+            )
+            method = "PATCH"
+        else:
+            url = (
+                "https://www.googleapis.com/upload/drive/v3/files"
+                "?uploadType=multipart&fields=id,name,webViewLink,parents&supportsAllDrives=true"
+            )
+            method = "POST"
+        result = self.request(
+            url, method=method, data=body,
+            content_type=f"multipart/related; boundary={boundary}",
+        )
+        if existing_id:
+            parents = [str(p) for p in result.get("parents") or []]
+            if parent_id and parent_id not in parents:
+                remove = ",".join(parents)
+                move_url = (
+                    f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(existing_id)}"
+                    f"?addParents={urllib.parse.quote(parent_id)}"
+                    + (f"&removeParents={urllib.parse.quote(remove)}" if remove else "")
+                    + "&fields=id,name,webViewLink,parents&supportsAllDrives=true"
+                )
+                result = self.request(move_url, method="PATCH", data=b"{}")
+        return result
+
+
+def normalize_mind_map(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, list):
+        raw = {"nodes": raw}
+    if not isinstance(raw, dict):
+        return None
+    nodes = raw.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    clean = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        title = str(node.get("title") or node.get("label") or node.get("text") or "").strip()
+        if not title:
+            continue
+        clean.append({
+            "node_id": str(node.get("node_id") or node.get("id") or len(clean) + 1),
+            "parent_node_id": str(node.get("parent_node_id") or node.get("parent_id") or ""),
+            "title": title,
+            "color": str(node.get("color") or ""),
+        })
+    return {"type": str(raw.get("type") or "mind_map"), "nodes": clean} if clean else None
+
+
+def mind_map_tree(mind_map: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not mind_map:
+        return []
+    nodes = {str(n["node_id"]): {**n, "children": []} for n in mind_map.get("nodes") or []}
+    roots = []
+    for node in nodes.values():
+        parent = nodes.get(str(node.get("parent_node_id") or ""))
+        if parent and parent is not node:
+            parent["children"].append(node)
+        else:
+            roots.append(node)
+    return roots
+
+
+def mind_map_outline_html(mind_map: dict[str, Any] | None) -> str:
+    roots = mind_map_tree(mind_map)
+    if not roots:
+        return ""
+
+    def render(nodes: list[dict[str, Any]]) -> str:
+        items = []
+        for node in nodes:
+            children = render(node.get("children") or [])
+            items.append(f"<li>{html.escape(str(node.get('title') or ''))}{children}</li>")
+        return "<ul>" + "".join(items) + "</ul>"
+
+    return "<h2>Mind map</h2>" + render(roots)
+
+
+def markdown_to_html(markdown: str) -> str:
+    lines = markdown.replace("\r\n", "\n").split("\n")
+    out: list[str] = []
+    in_list = False
+    list_tag = "ul"
+
+    def inline(text: str) -> str:
+        text = html.escape(text)
+        text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+        text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", text)
+        text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+        text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r'<a href="\2">\1</a>', text)
+        return text
+
+    def close_list() -> None:
+        nonlocal in_list
+        if in_list:
+            out.append(f"</{list_tag}>")
+            in_list = False
+
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            close_list()
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.+)$", line)
+        if heading:
+            close_list()
+            level = min(6, len(heading.group(1)) + 1)
+            out.append(f"<h{level}>{inline(heading.group(2).strip())}</h{level}>")
+            continue
+        bullet = re.match(r"^\s*[-*+]\s+(?:\[( |x|X)\]\s+)?(.+)$", line)
+        numbered = re.match(r"^\s*\d+[.)]\s+(.+)$", line)
+        if bullet or numbered:
+            tag = "ol" if numbered else "ul"
+            if not in_list or list_tag != tag:
+                close_list()
+                list_tag = tag
+                out.append(f"<{tag}>")
+                in_list = True
+            text = (numbered.group(1) if numbered else bullet.group(2)).strip()
+            prefix = ""
+            if bullet and bullet.group(1) is not None:
+                prefix = "☑ " if bullet.group(1).lower() == "x" else "☐ "
+            out.append(f"<li>{prefix}{inline(text)}</li>")
+            continue
+        close_list()
+        if line.strip().startswith(">"):
+            out.append(f"<blockquote>{inline(line.strip().lstrip('>').strip())}</blockquote>")
+        else:
+            out.append(f"<p>{inline(line.strip())}</p>")
+    close_list()
+    return "\n".join(out)
+
+
+def recording_google_html(meta: dict[str, Any], root: Path, include_transcript: bool) -> str:
+    record = public_record(meta, root, include_content=True)
+    title = str(record.get("title") or "Untitled recording")
+    recorded = str(record.get("recording_at") or record.get("created_at") or "")
+    folder = str(record.get("local_folder") or "Inbox")
+    duration = float(record.get("duration") or 0)
+    duration_text = f"{int(duration // 60)}m {int(duration % 60):02d}s" if duration else ""
+    summary = str(record.get("summary_markdown") or "").strip()
+    # summary.md starts with title/recorded/summary headings; the Doc gets its
+    # own title and metadata, so remove that duplicated preamble when present.
+    summary = re.sub(r"^# .+?\n+(?:Recorded: .+?\n+)?## Summary\s*\n+", "", summary, flags=re.S)
+    parts = [
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>",
+        f"<h1>{html.escape(title)}</h1>",
+        "<p>"
+        + " · ".join(html.escape(x) for x in [recorded, duration_text, folder] if x)
+        + "</p>",
+        "<h2>Summary</h2>",
+        markdown_to_html(summary) if summary else "<p>No summary downloaded.</p>",
+    ]
+    actions = record.get("action_items") or []
+    if actions:
+        parts.append("<h2>Action items</h2><ul>")
+        for action in actions:
+            done = bool(action.get("local_completed", action.get("completed")))
+            suffix = ""
+            if action.get("assignee"):
+                suffix += f" — {action['assignee']}"
+            if action.get("due_date"):
+                suffix += f" (due {action['due_date']})"
+            parts.append(f"<li>{'☑' if done else '☐'} {html.escape(str(action.get('text') or ''))}{html.escape(suffix)}</li>")
+        parts.append("</ul>")
+    parts.append(mind_map_outline_html(record.get("mind_map")))
+    notes = str(record.get("notes") or "").strip()
+    if notes:
+        parts.extend(["<h2>My notes</h2>", markdown_to_html(notes)])
+    if include_transcript:
+        transcript = str(record.get("transcript_text") or "").strip()
+        if transcript:
+            parts.extend(["<h2>Transcript</h2>", markdown_to_html(transcript)])
+    parts.append("<hr><p><em>Synced from Pocket Archive. The local archive remains the source of truth.</em></p>")
+    parts.append("</body></html>")
+    return "\n".join(part for part in parts if part)
+
+
+def google_doc_title(meta: dict[str, Any]) -> str:
+    dt = parse_datetime(str(meta.get("recording_at") or meta.get("created_at") or ""))
+    prefix = dt.astimezone().strftime("%Y-%m-%d") if dt else "Undated"
+    return f"{prefix} — {meta.get('title') or 'Untitled recording'}"
+
+
+def sync_recording_to_google(
+    meta: dict[str, Any],
+    root: Path,
+    client: GoogleDriveClient | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    google = google_settings()
+    client = client or GoogleDriveClient()
+    dt = parse_datetime(str(meta.get("recording_at") or meta.get("created_at") or "")) or datetime.now(timezone.utc)
+    local_dt = dt.astimezone()
+    parts = [
+        google["root_folder_name"] or "Pocket Archive",
+        safe_folder_name(meta.get("local_folder") or "Inbox"),
+        f"{local_dt:%Y}",
+        f"{local_dt:%Y-%m}",
+    ]
+    html_body = recording_google_html(meta, root, google["include_transcript"])
+    content_hash = hashlib.sha256(html_body.encode()).hexdigest()
+    folder_path = "/".join(parts)
+    if (
+        not force
+        and meta.get("google_doc_id")
+        and meta.get("google_content_hash") == content_hash
+        and meta.get("google_folder_path") == folder_path
+    ):
+        return {**meta, "_google_skipped": True}
+    parent_id = client.ensure_folder_path(parts)
+    result = client.upload_google_doc(
+        title=google_doc_title(meta),
+        html_body=html_body,
+        parent_id=parent_id,
+        existing_id=str(meta.get("google_doc_id") or "") or None,
+    )
+    updated = dict(meta)
+    updated.update({
+        "google_doc_id": str(result.get("id") or meta.get("google_doc_id") or ""),
+        "google_doc_url": str(result.get("webViewLink") or meta.get("google_doc_url") or ""),
+        "google_folder_id": parent_id,
+        "google_folder_path": folder_path,
+        "google_content_hash": content_hash,
+        "google_synced_at": now_iso(),
+    })
+    stored = {k: v for k, v in updated.items() if not k.startswith("_")}
+    atomic_write_json(Path(updated["_dir"]) / "metadata.json", stored)
+    return updated
+
+
+def set_google_sync_state(**updates: Any) -> None:
+    with SYNC_LOCK:
+        GOOGLE_SYNC_STATE.update(updates)
+
+
+def sync_all_to_google(folder: str | None = None) -> dict[str, Any]:
+    root = archive_root()
+    records = [
+        record for record in scan_recordings(root)
+        if not record.get("trashed_at")
+        and (not folder or safe_folder_name(record.get("local_folder") or "Inbox") == folder)
+    ]
+    client = GoogleDriveClient()
+    set_google_sync_state(
+        running=True, current=0, total=len(records), synced=0, skipped=0,
+        errors=[], message=f"Syncing {len(records)} recording(s) to Google Docs…",
+        finished_at=None,
+    )
+    synced = skipped = 0
+    errors: list[str] = []
+    try:
+        for index, meta in enumerate(records, start=1):
+            set_google_sync_state(current=index, message=f"Google Docs {index} of {len(records)}: {meta.get('title')}")
+            try:
+                updated = sync_recording_to_google(meta, root, client)
+                if updated.get("_google_skipped"):
+                    skipped += 1
+                else:
+                    synced += 1
+            except Exception as exc:
+                errors.append(f"{meta.get('title')}: {exc}")
+            set_google_sync_state(synced=synced, skipped=skipped, errors=errors[-50:])
+        result = {
+            "ok": not errors, "total": len(records), "synced": synced,
+            "skipped": skipped, "errors": errors, "finished_at": now_iso(),
+        }
+        save_google_settings({"last_sync_at": result["finished_at"], "last_sync_result": result})
+        set_google_sync_state(
+            running=False, finished_at=result["finished_at"], errors=errors[-50:],
+            message=(
+                f"Google Docs sync complete: {synced} synced, {skipped} already current"
+                + (f", {len(errors)} error(s)." if errors else ".")
+            ),
+        )
+        return result
+    except Exception as exc:
+        set_google_sync_state(running=False, message=str(exc), errors=[str(exc)], finished_at=now_iso())
+        raise
+
+
+def start_google_sync_async(folder: str | None = None) -> bool:
+    with SYNC_LOCK:
+        if GOOGLE_SYNC_STATE.get("running"):
+            return False
+        GOOGLE_SYNC_STATE["running"] = True
+        GOOGLE_SYNC_STATE["message"] = "Starting Google Docs sync…"
+
+    def run() -> None:
+        try:
+            sync_all_to_google(folder)
+        except Exception:
+            traceback.print_exc()
+
+    threading.Thread(target=run, daemon=True, name="pocket-google-sync").start()
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"PocketArchive/{VERSION}"
 
@@ -1778,6 +2373,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_static("index.html")
             if path.startswith("/static/"):
                 return self.serve_static(path.removeprefix("/static/"))
+            if path == "/oauth/google/callback":
+                return self.api_google_callback(query)
             if path == "/api/status":
                 return self.api_status()
             if path == "/api/recordings":
@@ -1818,6 +2415,22 @@ class Handler(BaseHTTPRequestHandler):
                     include_trashed=bool(body.get("include_trashed")),
                 )
                 return self.send_json({"ok": True, "started": started, "sync": SYNC_STATE})
+            if path == "/api/google/auth-url":
+                try:
+                    return self.send_json({"ok": True, "url": google_auth_url()})
+                except Exception as exc:
+                    return self.send_error_json(str(exc), 400)
+            if path == "/api/google/disconnect":
+                save_google_settings({"refresh_token": "", "access_token": "", "access_token_expires_at": 0, "email": ""})
+                return self.send_json({"ok": True, "message": "Google disconnected. Docs already created in Drive were not deleted."})
+            if path == "/api/google/sync":
+                body = self.read_json_body()
+                try:
+                    google_access_token()
+                except Exception as exc:
+                    return self.send_error_json(str(exc), 400)
+                started = start_google_sync_async(str(body.get("folder") or "") or None)
+                return self.send_json({"ok": True, "started": started, "google_sync": GOOGLE_SYNC_STATE})
             if path == "/api/compress-audio":
                 started = start_compression_async()
                 return self.send_json({"ok": True, "started": started, "compression": COMPRESSION_STATE})
@@ -1833,7 +2446,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api_rename_folder()
             if path == "/api/import":
                 return self.api_import()
-            match = re.fullmatch(r"/api/recordings/([^/]+)/(update|trash|restore|delete|reveal|refresh)", path)
+            match = re.fullmatch(r"/api/recordings/([^/]+)/(update|trash|restore|delete|reveal|refresh|google-sync)", path)
             if match:
                 return self.api_recording_action(urllib.parse.unquote(match.group(1)), match.group(2))
             self.send_error_json("Not found.", 404)
@@ -1896,6 +2509,7 @@ class Handler(BaseHTTPRequestHandler):
                 "audio_bitrate_kbps": int(cfg.get("audio_bitrate_kbps") or 32),
                 "audio_compressor": audio_compressor(),
                 "compression": COMPRESSION_STATE,
+                "google": public_google_status(cfg),
                 "host": cfg.get("host"),
                 "port": cfg.get("port"),
                 "local_url": f"http://127.0.0.1:{int(cfg.get('port') or DEFAULT_PORT)}",
@@ -2065,6 +2679,34 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
+    def api_google_callback(self, query: dict[str, list[str]]) -> None:
+        error = (query.get("error") or [""])[0]
+        if error:
+            message = (query.get("error_description") or [error])[0]
+            return self.send_google_callback_page(False, f"Google sign-in was not completed: {message}")
+        try:
+            google = complete_google_oauth(
+                (query.get("code") or [""])[0],
+                (query.get("state") or [""])[0],
+            )
+        except Exception as exc:
+            return self.send_google_callback_page(False, str(exc))
+        return self.send_google_callback_page(
+            True,
+            f"Connected to Google as {google.get('email') or 'your Google account'}. You can close this tab and return to Pocket Archive Settings.",
+        )
+
+    def send_google_callback_page(self, ok: bool, message: str) -> None:
+        title = "Google connected" if ok else "Google connection failed"
+        body = f"""<!doctype html><html><head><meta charset="utf-8"><title>{title}</title>
+        <style>body{{font-family:system-ui,sans-serif;background:#f3eee7;color:#231c18;padding:48px}}main{{max-width:640px;margin:auto;background:#fffcf7;border:1px solid #ded3c7;padding:32px}}a{{color:#c2410c;font-weight:700}}</style></head>
+        <body><main><h1>{title}</h1><p>{html.escape(message)}</p><p><a href="/">Return to Pocket Archive</a></p></main></body></html>""".encode()
+        self.send_response(200 if ok else 400)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def api_settings(self) -> None:
         body = self.read_json_body()
         cfg = load_config()
@@ -2104,6 +2746,28 @@ class Handler(BaseHTTPRequestHandler):
             if not 1024 <= port <= 65535:
                 return self.send_error_json("Port must be between 1024 and 65535.")
             cfg["port"] = port
+        if any(k in body for k in ("google_client_id", "google_client_secret", "google_root_folder_name",
+                                    "google_auto_sync", "google_include_transcript", "remove_google_client_secret")):
+            google = google_settings(cfg)
+            if "google_client_id" in body:
+                google["client_id"] = str(body.get("google_client_id") or "").strip()
+            if str(body.get("google_client_secret") or "").strip():
+                google["client_secret"] = str(body["google_client_secret"]).strip()
+            if body.get("remove_google_client_secret"):
+                google["client_secret"] = ""
+                google["refresh_token"] = ""
+                google["access_token"] = ""
+            if "google_root_folder_name" in body:
+                new_root = safe_folder_name(body.get("google_root_folder_name"), fallback="Pocket Archive")
+                if new_root != google["root_folder_name"]:
+                    google["root_folder_name"] = new_root
+                    google["root_folder_id"] = ""
+                    google["folder_ids"] = {}
+            if "google_auto_sync" in body:
+                google["auto_sync"] = bool(body["google_auto_sync"])
+            if "google_include_transcript" in body:
+                google["include_transcript"] = bool(body["google_include_transcript"])
+            cfg["google"] = google
         save_config(cfg)
         archive_root(cfg)
         self.send_json({"ok": True, "configured": bool(cfg.get("api_key")), "restart_required": True})
@@ -2168,6 +2832,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self.send_error_json(str(exc), 502)
             return self.send_json({"ok": True, "recording": refreshed, "message": "Refreshed from Pocket; local audio was replaced with Pocket's current version."})
+        if action == "google-sync":
+            try:
+                updated = sync_recording_to_google(meta, root, force=bool(body.get("force", True)))
+            except Exception as exc:
+                return self.send_error_json(str(exc), 502)
+            return self.send_json({
+                "ok": True,
+                "recording": public_record(updated, root, include_content=True),
+                "message": "Synced to Google Docs.",
+            })
         if action == "update":
             updated = update_record(meta, body, root)
             return self.send_json({"ok": True, "recording": public_record(updated, root, include_content=True)})
